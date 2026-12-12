@@ -108,20 +108,20 @@ Check boxes as work lands.
 
 Engine:
 
-- [ ] `engine-output` crate with `AudioSink` trait: `open(format) -> Sink`, `write(frames)`, `latency()`, `device_list()`. Backends: `cpal` shared and `NullSink` (for CI, selected by `--null-output`)
-- [ ] Decoder wrapper over symphonia: open path, probe, expose `duration`, `sample_rate`, `channels`, `bit_depth`, seekable decode to interleaved `f32`
-- [ ] Player thread: `load`, `play`, `pause`, `stop`, `seek`, `set_volume` (apply the v^3 taper the app uses today)
-- [ ] Ring buffer between player and output; underrun counter exposed in a debug event
-- [ ] Events: `position` about every 100 ms while playing, `track_changed`, `ended`, `error` with a proper `ErrorCode`
-- [ ] `list_devices` and `set_device` (add the command, bump protocol if needed), with `default` fallback when the device disappears
-- [ ] Formats: FLAC, WAV, MP3, AAC/M4A (AAC), Ogg Vorbis. Opus can slip to phase 2 but must land before the native engine becomes the default
+- [x] `engine-output` crate with `AudioSink` trait: `open(format) -> Sink`, `write(frames)`, `latency()`, `device_list()`. Backends: `cpal` shared and `NullSink` (for CI, selected by `--null-output`)
+- [x] Decoder wrapper over symphonia: open path, probe, expose `duration`, `sample_rate`, `channels`, `bit_depth`, seekable decode to interleaved `f32`
+- [x] Player thread: `load`, `play`, `pause`, `stop`, `seek`, `set_volume` (apply the v^3 taper the app uses today)
+- [x] Ring buffer between player and output; underrun counter exposed in a debug event
+- [x] Events: `position` about every 100 ms while playing, `track_changed`, `ended`, `error` with a proper `ErrorCode`
+- [x] `list_devices` and `set_device` (add the command, bump protocol if needed), with `default` fallback when the device disappears
+- [x] Formats: FLAC, WAV, MP3, AAC/M4A (AAC), Ogg Vorbis (each verified against a fixture). Opus can slip to phase 2 but must land before the native engine becomes the default
 
 Engine tests:
 
-- [ ] Fixture set (a few KB each, committed): 1 s sine for each format and for 16/24-bit, 44.1/48/96 kHz
-- [ ] FLAC bit-exactness: decode and compare the PCM MD5 with the MD5 stored in FLAC STREAMINFO
-- [ ] Seek accuracy: seek to N ms, first frame is within one packet of N
-- [ ] Null-sink end-to-end: `load` then `play` reaches `ended` with the expected frame count
+- [x] Fixture set (committed, ~200 KB, regenerate with `tools/gen_fixtures.py`): 0.5 s sines, FLAC at 16/44.1, 24/48, 24/96 plus a stereo file, WAV 16/44.1 and 24/48, and one each of MP3, M4A (AAC) and Ogg Vorbis. Not the full rate x depth matrix; add cases as bugs need them
+- [x] FLAC bit-exactness: decode and compare the PCM MD5 with the MD5 stored in FLAC STREAMINFO
+- [x] Seek accuracy: seek to N ms, first frame is within one packet of N
+- [x] Null-sink end-to-end: `load` then `play` reaches `ended` with the expected frame count
 
 App integration (in `EchoVaultHQ/EchoVault`):
 

@@ -109,7 +109,7 @@ where
             move |data: &mut [T], _| {
                 for chunk in data.chunks_mut(scratch.len()) {
                     let buf = &mut scratch[..chunk.len()];
-                    callback.fill(buf);
+                    let _ = callback.fill(buf);
                     for (dst, src) in chunk.iter_mut().zip(buf.iter()) {
                         *dst = T::from_sample(*src);
                     }

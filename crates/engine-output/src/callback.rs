@@ -23,8 +23,9 @@ impl OutputCallback {
     }
 
     /// Fill `out` (interleaved, a whole number of frames). Silence while
-    /// paused or starved.
-    pub fn fill(&mut self, out: &mut [f32]) {
+    /// paused or starved. Returns how many frames at the start of `out` are
+    /// real audio; the rest is silence.
+    pub fn fill(&mut self, out: &mut [f32]) -> usize {
         let requested = self.shared.flush_requested.load(Ordering::Acquire);
         if requested != self.acked {
             let n = self.consumer.slots();
@@ -40,7 +41,7 @@ impl OutputCallback {
 
         if !self.shared.playing.load(Ordering::Relaxed) {
             out.fill(0.0);
-            return;
+            return 0;
         }
 
         let gain = f32::from_bits(self.shared.gain.load(Ordering::Relaxed));
@@ -65,8 +66,10 @@ impl OutputCallback {
         if n < want && self.shared.input_active.load(Ordering::Relaxed) {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
         }
+        let frames = n / self.channels;
         self.shared
             .frames_played
-            .fetch_add((n / self.channels) as u64, Ordering::Relaxed);
+            .fetch_add(frames as u64, Ordering::Relaxed);
+        frames
     }
 }

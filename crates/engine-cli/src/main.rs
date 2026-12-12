@@ -2,6 +2,8 @@
 //! stdout carries protocol only; diagnostics go to stderr.
 
 use std::io::{self, BufRead, Write};
+use std::sync::mpsc;
+use std::thread;
 
 use echovault_core::{Engine, ENGINE_VERSION};
 use echovault_output::cpal_sink::CpalSink;
@@ -91,12 +93,25 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let mut engine = Engine::new();
+    // One thread owns stdout and writes whole lines, so replies and the
+    // player's asynchronous events can never interleave mid-line.
+    let (event_tx, event_rx) = mpsc::channel::<Event>();
+    let writer = thread::Builder::new()
+        .name("stdout".into())
+        .spawn(move || {
+            let mut stdout = io::stdout().lock();
+            for event in event_rx {
+                if emit(&mut stdout, &event).is_err() {
+                    break; // the app went away
+                }
+            }
+        })?;
+
+    let null_output = args.null_output;
+    let mut engine = Engine::new(Box::new(move || make_sink(null_output)), event_tx.clone());
+    let _ = event_tx.send(engine.ready_event());
+
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
-
-    emit(&mut stdout, &engine.ready_event())?;
-
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -104,24 +119,23 @@ fn main() -> io::Result<()> {
         }
         match serde_json::from_str::<Request>(&line) {
             Ok(req) => {
-                let outcome = engine.handle(req);
-                for event in &outcome.events {
-                    emit(&mut stdout, event)?;
-                }
-                if outcome.shutdown {
+                if engine.handle(req) {
                     break;
                 }
             }
-            Err(err) => emit(
-                &mut stdout,
-                &Event::Error {
+            Err(err) => {
+                let _ = event_tx.send(Event::Error {
                     id: None,
                     code: ErrorCode::BadRequest,
                     message: err.to_string(),
-                },
-            )?,
+                });
+            }
         }
     }
-    // stdin closed (the app exited): leave quietly.
+
+    // stdin closed or shutdown: stop the player, then let the writer drain.
+    drop(engine);
+    drop(event_tx);
+    let _ = writer.join();
     Ok(())
 }

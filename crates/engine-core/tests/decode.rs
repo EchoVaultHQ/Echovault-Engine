@@ -214,3 +214,26 @@ fn a_file_that_is_not_audio_is_unsupported() {
         .unwrap();
     assert!(matches!(err, DecodeError::Unsupported(_)), "{err:?}");
 }
+
+#[test]
+fn a_decoder_can_be_rewound_after_reaching_the_end() {
+    for name in ["sine_16_44100.flac", "sine_44100.mp3", "sine_44100.ogg"] {
+        let mut dec = Decoder::open(&fixture(name)).unwrap();
+        let mut first = Vec::new();
+        while dec.read(&mut first).unwrap().is_some() {}
+        dec.seek_frames(0).unwrap();
+        let mut second = Vec::new();
+        while dec.read(&mut second).unwrap().is_some() {}
+        assert_eq!(first.len(), second.len(), "{name}: second pass differs");
+    }
+}
+
+#[test]
+fn consecutive_seeks_without_reading_work() {
+    let mut dec = Decoder::open(&fixture("sine_16_44100.flac")).unwrap();
+    dec.seek_frames(11_025).unwrap();
+    dec.seek_frames(11_025).unwrap();
+    let mut out = Vec::new();
+    while dec.read(&mut out).unwrap().is_some() {}
+    assert_eq!(out.len(), 11_025);
+}

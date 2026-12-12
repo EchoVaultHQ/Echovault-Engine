@@ -38,14 +38,25 @@ backend.
 | `hello` | `protocol_version` | `ack` / `error` | implemented |
 | `ping` | | `pong` | implemented |
 | `shutdown` | | `ack`, then exit | implemented |
-| `list_devices` | | `devices` | stub (empty list) |
-| `load` | `path` | `ack`, then `track_changed` | phase 1 |
-| `play` / `pause` / `stop` | | `ack` | phase 1 |
-| `seek` | `position_ms` | `ack` | phase 1 |
-| `set_volume` | `volume` (0.0 to 1.0, linear; engine applies the taper) | `ack` | phase 1 |
+| `list_devices` | | `devices` | implemented |
+| `set_device` | `device` (an id from `devices`, or `null` for the system default) | `ack` / `error` (`device_failed`) | implemented |
+| `load` | `path` | `ack`, then `track_changed`; `error` on failure | implemented |
+| `play` / `pause` / `stop` | | `ack` | implemented |
+| `seek` | `position_ms` | `ack`, then one `position` | implemented |
+| `set_volume` | `volume` (0.0 to 1.0, linear; engine applies the taper) | `ack` | implemented |
 | `set_next` | `path` or `null` | `ack` | phase 2 |
 
 Unimplemented commands reply `error` with code `not_implemented`.
+
+Playback semantics:
+
+- `load` stops whatever was playing and leaves the new track stopped at 0; send `play` to start it. A failed `load` leaves nothing loaded.
+- `play`, `seek` with no track loaded: `error` `bad_request`.
+- `stop` rewinds to the start and keeps the track loaded, so `play` starts it again. The same happens when a track reaches its end, after `ended`.
+- `seek` past the end is clamped; if playing, the track ends.
+- `set_device` while a track is loaded reopens the output and carries on from the same position. If the chosen device later disappears, the engine falls back to the system default (logged on stderr).
+- Volume is applied by the engine as `volume^3`.
+- Output formats: the device must accept the file's sample rate and channel count in shared mode. Otherwise `load` fails with `device_failed` (resampling arrives with phase 2).
 
 ## Events
 
@@ -55,9 +66,9 @@ Unimplemented commands reply `error` with code `not_implemented`.
 | `pong` | | reply to `ping` |
 | `ack` | `id` | command accepted |
 | `error` | `id`, `code`, `message` | command failed, or a malformed line (`id` null) |
-| `position` | `position_ms`, `duration_ms` | about every 100 ms while playing |
-| `track_changed` | `path` | a new track started being heard (gapless hand-off included) |
-| `ended` | | the queue ran out |
+| `position` | `position_ms`, `duration_ms` (0 if unknown) | about every 100 ms while playing, and once after each `seek` |
+| `track_changed` | `path` | a track was loaded (gapless hand-off will also send it, in phase 2) |
+| `ended` | | the loaded track played to its end |
 | `devices` | `devices: [{id, name, is_default}]` | reply to `list_devices` |
 
 ## Error codes

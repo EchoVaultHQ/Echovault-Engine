@@ -54,7 +54,7 @@ fn run(mut callback: OutputCallback, format: StreamFormat, pace: Pace, stop: Arc
     let step = Duration::from_secs_f64(frames as f64 / format.sample_rate as f64);
     let mut next = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        callback.fill(&mut buf);
+        let _ = callback.fill(&mut buf);
         match pace {
             Pace::Realtime => {
                 next += step;
@@ -194,7 +194,7 @@ mod tests {
         stream.set_gain(0.5);
         stream.write(&[1.0; 8]);
         let mut out = [0.0f32; 8];
-        cb.fill(&mut out);
+        assert_eq!(cb.fill(&mut out), 4);
         assert_eq!(out, [0.5; 8]);
     }
 

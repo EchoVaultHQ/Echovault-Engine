@@ -172,6 +172,7 @@ dependencies = [
 name = "echovault-core"
 version = "0.0.1"
 dependencies = [
+ "echovault-output",
  "echovault-protocol",
  "md-5",
  "symphonia",

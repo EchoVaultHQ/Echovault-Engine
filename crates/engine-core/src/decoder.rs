@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
@@ -54,6 +54,7 @@ impl TrackInfo {
 }
 
 pub struct Decoder {
+    path: PathBuf,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -66,6 +67,10 @@ pub struct Decoder {
     skip_until: u64,
     /// Set by a seek to (or past) the end of the file: nothing left to read.
     at_end: bool,
+    /// The reader has returned its last packet. Symphonia's readers do not
+    /// all recover from a seek after that (the FLAC reader yields one packet
+    /// and stops), so `seek_frames` reopens the file instead.
+    read_to_end: bool,
 }
 
 fn map_error(err: SymError) -> DecodeError {
@@ -143,6 +148,7 @@ impl Decoder {
         let start_ts = track.start_ts;
 
         Ok(Decoder {
+            path: path.to_path_buf(),
             format,
             decoder,
             track_id,
@@ -152,6 +158,7 @@ impl Decoder {
             frame_pos: 0,
             skip_until: 0,
             at_end: false,
+            read_to_end: false,
         })
     }
 
@@ -166,6 +173,9 @@ impl Decoder {
 
     /// Seek so the next frame read is exactly `frame` (or the end of the file).
     pub fn seek_frames(&mut self, frame: u64) -> Result<(), DecodeError> {
+        if self.read_to_end {
+            *self = Decoder::open(&self.path)?;
+        }
         let rate = u64::from(self.info.sample_rate);
         let target = match self.info.total_frames {
             Some(total) => frame.min(total),
@@ -233,9 +243,13 @@ impl Decoder {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(p)) => p,
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    self.read_to_end = true;
+                    return Ok(None);
+                }
                 Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Ok(None)
+                    self.read_to_end = true;
+                    return Ok(None);
                 }
                 Err(e) => return Err(map_error(e)),
             };
