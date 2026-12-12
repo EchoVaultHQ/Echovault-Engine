@@ -15,3 +15,4 @@ path = "src/main.rs"
 echovault-protocol.workspace = true
 echovault-core.workspace = true
 serde_json.workspace = true
+echovault-output = { workspace = true, features = ["cpal"] }

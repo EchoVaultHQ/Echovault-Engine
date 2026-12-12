@@ -1,0 +1,208 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::{
+    new_stream, AudioSink, DeviceDesc, OutputCallback, OutputStream, SinkError, StreamFormat,
+};
+
+pub const NULL_DEVICE_ID: &str = "null";
+
+/// How fast the null device consumes audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    /// At the stream's sample rate, like a real device. For `--null-output`.
+    Realtime,
+    /// As fast as the producer supplies it. Keeps tests quick.
+    Unpaced,
+}
+
+/// A sink that plays nowhere. It drives the same ring buffer and pull code as
+/// a real device, so the player behaves identically, with no sound card.
+pub struct NullSink {
+    pace: Pace,
+}
+
+impl NullSink {
+    pub fn new(pace: Pace) -> Self {
+        NullSink { pace }
+    }
+}
+
+struct Drain {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(mut callback: OutputCallback, format: StreamFormat, pace: Pace, stop: Arc<AtomicBool>) {
+    // 10 ms per pull when paced; a bigger bite when unpaced.
+    let frames = match pace {
+        Pace::Realtime => (format.sample_rate / 100).max(1) as usize,
+        Pace::Unpaced => 4096,
+    };
+    let mut buf = vec![0.0f32; frames * format.channels as usize];
+    let step = Duration::from_secs_f64(frames as f64 / format.sample_rate as f64);
+    let mut next = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        callback.fill(&mut buf);
+        match pace {
+            Pace::Realtime => {
+                next += step;
+                let now = Instant::now();
+                if next > now {
+                    thread::sleep(next - now);
+                } else {
+                    next = now; // fell behind (suspended); don't try to catch up
+                }
+            }
+            Pace::Unpaced => thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+impl AudioSink for NullSink {
+    fn devices(&self) -> Result<Vec<DeviceDesc>, SinkError> {
+        Ok(vec![DeviceDesc {
+            id: NULL_DEVICE_ID.into(),
+            name: "Null output".into(),
+            is_default: true,
+        }])
+    }
+
+    fn open(
+        &mut self,
+        format: StreamFormat,
+        device: Option<&str>,
+    ) -> Result<OutputStream, SinkError> {
+        match device {
+            None | Some(NULL_DEVICE_ID) => {}
+            Some(other) => return Err(SinkError::DeviceNotFound(other.to_string())),
+        }
+        let (mut stream, callback) = new_stream(format, Duration::from_millis(500));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pace = self.pace;
+        let thread = {
+            let stop = stop.clone();
+            thread::Builder::new()
+                .name("null-sink".into())
+                .spawn(move || run(callback, format, pace, stop))
+                .map_err(|e| SinkError::Backend(e.to_string()))?
+        };
+        stream.keep_alive(Box::new(Drain {
+            stop,
+            thread: Some(thread),
+        }));
+        Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORMAT: StreamFormat = StreamFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn plays_what_was_written_and_counts_frames() {
+        let mut stream = NullSink::new(Pace::Unpaced).open(FORMAT, None).unwrap();
+        stream.set_playing(true);
+        let samples = vec![0.25f32; 4800 * 2]; // 100 ms
+        assert_eq!(stream.write(&samples), samples.len());
+        stream.finish();
+        wait_until(|| stream.frames_played() == 4800);
+        assert_eq!(stream.underruns(), 0);
+    }
+
+    #[test]
+    fn paused_stream_consumes_nothing() {
+        let mut stream = NullSink::new(Pace::Unpaced).open(FORMAT, None).unwrap();
+        stream.write(&vec![0.0; 960]);
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(stream.frames_played(), 0);
+        stream.set_playing(true);
+        wait_until(|| stream.frames_played() == 480);
+    }
+
+    #[test]
+    fn write_never_blocks_and_reports_a_full_ring() {
+        let mut stream = NullSink::new(Pace::Unpaced).open(FORMAT, None).unwrap();
+        // Paused, so nothing drains: 500 ms of stereo is the capacity.
+        let big = vec![0.0f32; 48_000 * 2];
+        let taken = stream.write(&big);
+        assert_eq!(taken, 24_000 * 2);
+        assert_eq!(stream.write(&big), 0);
+    }
+
+    #[test]
+    fn write_takes_whole_frames_only() {
+        let mut stream = NullSink::new(Pace::Unpaced).open(FORMAT, None).unwrap();
+        assert_eq!(stream.write(&[0.0; 7]), 6);
+    }
+
+    #[test]
+    fn flush_drops_buffered_audio_and_resets_the_position() {
+        let mut stream = NullSink::new(Pace::Unpaced).open(FORMAT, None).unwrap();
+        stream.write(&vec![0.0; 9600]);
+        stream.set_playing(true);
+        wait_until(|| stream.frames_played() == 4800);
+        stream.write(&vec![0.0; 9600]);
+        stream.set_playing(false);
+        stream.flush();
+        assert_eq!(
+            stream.frames_played(),
+            0,
+            "reads 0 while the flush is pending"
+        );
+        wait_until(|| stream.flush_done());
+        assert_eq!(stream.frames_played(), 0);
+        assert_eq!(stream.free_samples(), 24_000 * 2, "ring is empty again");
+    }
+
+    #[test]
+    fn running_dry_while_input_is_expected_counts_an_underrun() {
+        let mut stream = NullSink::new(Pace::Unpaced).open(FORMAT, None).unwrap();
+        stream.set_playing(true);
+        stream.write(&[0.0; 96]);
+        wait_until(|| stream.underruns() > 0);
+    }
+
+    #[test]
+    fn gain_scales_the_output() {
+        let (mut stream, mut cb) = new_stream(FORMAT, Duration::from_millis(100));
+        stream.set_playing(true);
+        stream.set_gain(0.5);
+        stream.write(&[1.0; 8]);
+        let mut out = [0.0f32; 8];
+        cb.fill(&mut out);
+        assert_eq!(out, [0.5; 8]);
+    }
+
+    #[test]
+    fn unknown_device_is_an_error() {
+        let err = NullSink::new(Pace::Unpaced)
+            .open(FORMAT, Some("nope"))
+            .err();
+        assert_eq!(err, Some(SinkError::DeviceNotFound("nope".into())));
+    }
+}

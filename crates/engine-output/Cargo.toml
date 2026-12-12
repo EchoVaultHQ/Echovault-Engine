@@ -1,0 +1,18 @@
+[package]
+name = "echovault-output"
+description = "Audio output for the EchoVault engine: the AudioSink trait and its backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# The real device backend. Off by default so the rest of the workspace builds
+# and tests without a sound stack (ALSA headers on Linux, etc).
+cpal = ["dep:cpal"]
+
+[dependencies]
+rtrb = "0.4"
+cpal = { version = "0.18", optional = true }
