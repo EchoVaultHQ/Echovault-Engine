@@ -65,7 +65,10 @@ mod tests {
     use super::*;
 
     fn req(command: Command) -> Request {
-        Request { id: Some(1), command }
+        Request {
+            id: Some(1),
+            command,
+        }
     }
 
     #[test]
@@ -84,7 +87,10 @@ mod tests {
         }));
         assert!(matches!(
             out.events[0],
-            Event::Error { code: ErrorCode::ProtocolMismatch, .. }
+            Event::Error {
+                code: ErrorCode::ProtocolMismatch,
+                ..
+            }
         ));
     }
 
@@ -98,7 +104,10 @@ mod tests {
         let out = Engine::new().handle(req(Command::Play));
         assert!(matches!(
             out.events[0],
-            Event::Error { code: ErrorCode::NotImplemented, .. }
+            Event::Error {
+                code: ErrorCode::NotImplemented,
+                ..
+            }
         ));
     }
 }

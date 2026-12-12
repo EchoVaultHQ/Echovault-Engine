@@ -21,17 +21,27 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
-    Hello { protocol_version: u32 },
+    Hello {
+        protocol_version: u32,
+    },
     Ping,
-    Load { path: String },
+    Load {
+        path: String,
+    },
     Play,
     Pause,
     Stop,
-    Seek { position_ms: u64 },
+    Seek {
+        position_ms: u64,
+    },
     /// Queue the next track for gapless hand-off; `None` clears it.
-    SetNext { path: Option<String> },
+    SetNext {
+        path: Option<String>,
+    },
     /// Linear 0.0..=1.0. The engine applies the perceptual taper.
-    SetVolume { volume: f32 },
+    SetVolume {
+        volume: f32,
+    },
     ListDevices,
     Shutdown,
 }
