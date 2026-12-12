@@ -82,4 +82,6 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+          # A maintainer reviews the assets and publishes by hand.
+          draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
