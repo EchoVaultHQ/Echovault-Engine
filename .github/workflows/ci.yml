@@ -66,3 +66,14 @@ jobs:
           echo "$out"
           echo "$out" | head -n1 | grep -q '"event":"ready"'
           echo "$out" | grep -q '"event":"ack","id":1'
+      - name: Play a fixture to the null output
+        shell: bash
+        run: |
+          # Relative: Git Bash's $PWD (/d/a/...) is not a path the native Windows binary can open.
+          f="crates/engine-core/tests/fixtures/sine_16_44100.flac"
+          out=$( (printf '{"id":1,"cmd":"load","path":"%s"}\n{"id":2,"cmd":"play"}\n' "$f"; sleep 2; printf '{"cmd":"shutdown"}\n') | ./target/debug/echovault-engine --null-output)
+          echo "$out"
+          echo "$out" | grep -q '"event":"track_changed"'
+          echo "$out" | grep -q '"event":"position"'
+          echo "$out" | grep -q '"event":"ended"'
+          ! echo "$out" | grep -q '"event":"error"'

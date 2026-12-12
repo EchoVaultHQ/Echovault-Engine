@@ -43,6 +43,10 @@ pub enum Command {
         volume: f32,
     },
     ListDevices,
+    /// Switch output device; `None` selects the system default.
+    SetDevice {
+        device: Option<String>,
+    },
     Shutdown,
 }
 
@@ -118,6 +122,19 @@ mod tests {
         let req: Request = serde_json::from_str(r#"{"cmd":"ping"}"#).unwrap();
         assert_eq!(req.id, None);
         assert_eq!(req.command, Command::Ping);
+    }
+
+    #[test]
+    fn set_device_accepts_null_for_the_default() {
+        let req: Request = serde_json::from_str(r#"{"cmd":"set_device","device":null}"#).unwrap();
+        assert_eq!(req.command, Command::SetDevice { device: None });
+        let req: Request = serde_json::from_str(r#"{"cmd":"set_device","device":"x:1"}"#).unwrap();
+        assert_eq!(
+            req.command,
+            Command::SetDevice {
+                device: Some("x:1".into())
+            }
+        );
     }
 
     #[test]

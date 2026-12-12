@@ -1,25 +1,41 @@
-//! Engine logic, kept free of stdin/stdout so it can be unit tested.
+//! Engine logic, kept free of stdin/stdout so it can be tested without a host.
 //!
-//! Phase 0: only the handshake and housekeeping commands work. Playback
-//! commands answer `not_implemented`. Decode (symphonia) and output (cpal)
-//! arrive in phase 1; see `docs/PLAN.md`.
+//! [`Engine::handle`] takes one request and returns at once. Every reply and
+//! every later event (position, track_changed, ended) comes out of the event
+//! channel given to [`Engine::new`], so a single writer can own stdout.
+
+pub mod decoder;
+mod player;
+
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
 
 use echovault_protocol::{Command, ErrorCode, Event, Request, PROTOCOL_VERSION};
 
+use player::Msg;
+pub use player::SinkFactory;
+
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// What the host loop should do after a request.
-pub struct Outcome {
-    pub events: Vec<Event>,
-    pub shutdown: bool,
+pub struct Engine {
+    events: Sender<Event>,
+    player: Option<(Sender<Msg>, JoinHandle<()>)>,
 }
 
-#[derive(Default)]
-pub struct Engine;
-
 impl Engine {
-    pub fn new() -> Self {
-        Self
+    /// `sink` runs on the player thread (some platform stream handles are not
+    /// `Send`), so the output is created there, not here.
+    pub fn new(sink: SinkFactory, events: Sender<Event>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let thread_events = events.clone();
+        let handle = thread::Builder::new()
+            .name("player".into())
+            .spawn(move || player::run(sink, rx, thread_events))
+            .expect("spawn player thread");
+        Engine {
+            events,
+            player: Some((tx, handle)),
+        }
     }
 
     /// The line the engine prints before reading any input.
@@ -30,84 +46,88 @@ impl Engine {
         }
     }
 
-    pub fn handle(&mut self, req: Request) -> Outcome {
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    fn forward(&self, id: Option<u64>, msg: Msg) {
+        let sent = self
+            .player
+            .as_ref()
+            .is_some_and(|(tx, _)| tx.send(msg).is_ok());
+        if !sent {
+            self.emit(Event::Error {
+                id,
+                code: ErrorCode::DeviceFailed,
+                message: "player thread is not running".into(),
+            });
+        }
+    }
+
+    /// Handle one request. Returns true when the host should exit.
+    pub fn handle(&mut self, req: Request) -> bool {
         let id = req.id;
-        let mut shutdown = false;
-        let events = match req.command {
+        match req.command {
             Command::Hello { protocol_version } if protocol_version != PROTOCOL_VERSION => {
-                vec![Event::Error {
+                self.emit(Event::Error {
                     id,
                     code: ErrorCode::ProtocolMismatch,
                     message: format!(
                         "app speaks protocol {protocol_version}, engine speaks {PROTOCOL_VERSION}"
                     ),
-                }]
+                });
             }
-            Command::Hello { .. } => vec![Event::Ack { id }],
-            Command::Ping => vec![Event::Pong],
-            Command::Shutdown => {
-                shutdown = true;
-                vec![Event::Ack { id }]
+            Command::Hello { .. } => self.emit(Event::Ack { id }),
+            Command::Ping => self.emit(Event::Pong),
+            Command::Load { path } => self.forward(id, Msg::Load { id, path }),
+            Command::Play => self.forward(id, Msg::Play { id }),
+            Command::Pause => self.forward(id, Msg::Pause { id }),
+            Command::Stop => self.forward(id, Msg::Stop { id }),
+            Command::Seek { position_ms } => self.forward(id, Msg::Seek { id, position_ms }),
+            Command::SetVolume { volume } => {
+                if volume.is_finite() {
+                    self.forward(id, Msg::SetVolume { id, volume });
+                } else {
+                    self.emit(Event::Error {
+                        id,
+                        code: ErrorCode::BadRequest,
+                        message: "volume must be a finite number".into(),
+                    });
+                }
             }
-            Command::ListDevices => vec![Event::Devices { devices: vec![] }],
-            _ => vec![Event::Error {
+            Command::ListDevices => self.forward(id, Msg::ListDevices { id }),
+            Command::SetDevice { device } => self.forward(id, Msg::SetDevice { id, device }),
+            Command::SetNext { .. } => self.emit(Event::Error {
                 id,
                 code: ErrorCode::NotImplemented,
-                message: "playback is not built yet".to_string(),
-            }],
-        };
-        Outcome { events, shutdown }
+                message: "gapless queueing arrives in phase 2".into(),
+            }),
+            Command::Shutdown => {
+                self.shutdown(id);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Stop the player thread and wait for it. It sends the `ack`.
+    fn shutdown(&mut self, id: Option<u64>) {
+        match self.player.take() {
+            Some((tx, handle)) => {
+                let _ = tx.send(Msg::Shutdown { id });
+                let _ = handle.join();
+            }
+            None => self.emit(Event::Ack { id }),
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn req(command: Command) -> Request {
-        Request {
-            id: Some(1),
-            command,
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // stdin closed without a shutdown request: still stop the thread.
+        if let Some((tx, handle)) = self.player.take() {
+            drop(tx);
+            let _ = handle.join();
         }
-    }
-
-    #[test]
-    fn hello_with_matching_version_is_acked() {
-        let out = Engine::new().handle(req(Command::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        }));
-        assert_eq!(out.events, vec![Event::Ack { id: Some(1) }]);
-        assert!(!out.shutdown);
-    }
-
-    #[test]
-    fn hello_with_wrong_version_is_a_mismatch() {
-        let out = Engine::new().handle(req(Command::Hello {
-            protocol_version: PROTOCOL_VERSION + 1,
-        }));
-        assert!(matches!(
-            out.events[0],
-            Event::Error {
-                code: ErrorCode::ProtocolMismatch,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn shutdown_stops_the_loop() {
-        assert!(Engine::new().handle(req(Command::Shutdown)).shutdown);
-    }
-
-    #[test]
-    fn playback_is_not_implemented_yet() {
-        let out = Engine::new().handle(req(Command::Play));
-        assert!(matches!(
-            out.events[0],
-            Event::Error {
-                code: ErrorCode::NotImplemented,
-                ..
-            }
-        ));
     }
 }
