@@ -4,6 +4,7 @@
 //! every later event (position, track_changed, ended) comes out of the event
 //! channel given to [`Engine::new`], so a single writer can own stdout.
 
+pub mod convert;
 pub mod decoder;
 mod player;
 

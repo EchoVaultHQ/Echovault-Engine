@@ -8,6 +8,7 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, StreamConfig};
 
+use crate::negotiate::{choose, FormatRange};
 use crate::{
     new_stream, AudioSink, DeviceDesc, OutputCallback, OutputStream, SinkError, StreamFormat,
 };
@@ -68,29 +69,39 @@ fn format_rank(format: SampleFormat) -> Option<u8> {
     }
 }
 
+/// Open the device with the closest format it offers to `wanted`: the file's
+/// rate and channels if possible, otherwise whatever [`choose`] picks, and
+/// the caller converts (see [`AudioSink::open`]).
 fn pick_config(
     device: &Device,
     wanted: StreamFormat,
-) -> Result<(StreamConfig, SampleFormat), SinkError> {
-    let ranges = device.supported_output_configs().map_err(backend)?;
-    let best = ranges
-        .filter(|r| {
-            r.channels() == wanted.channels
-                && (r.min_sample_rate()..=r.max_sample_rate()).contains(&wanted.sample_rate)
-        })
+) -> Result<(StreamConfig, SampleFormat, StreamFormat), SinkError> {
+    let mut offered: Vec<_> = device
+        .supported_output_configs()
+        .map_err(backend)?
         .filter_map(|r| format_rank(r.sample_format()).map(|rank| (rank, r)))
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, r)| r);
-    match best {
-        Some(range) => {
-            let config = range.with_sample_rate(wanted.sample_rate);
-            Ok((config.config(), config.sample_format()))
-        }
-        None => Err(SinkError::UnsupportedFormat(format!(
-            "device cannot play {} Hz, {} channels",
-            wanted.sample_rate, wanted.channels
-        ))),
-    }
+        .collect();
+    // Best sample format first: `choose` takes the earliest of equal fits.
+    offered.sort_by_key(|(rank, _)| *rank);
+
+    let ranges: Vec<FormatRange> = offered
+        .iter()
+        .map(|(_, r)| FormatRange {
+            channels: r.channels(),
+            min_rate: r.min_sample_rate(),
+            max_rate: r.max_sample_rate(),
+        })
+        .collect();
+    let native = device.default_output_config().ok().map(|c| StreamFormat {
+        sample_rate: c.sample_rate(),
+        channels: c.channels(),
+    });
+
+    let (index, actual) = choose(wanted, native, &ranges).ok_or_else(|| {
+        SinkError::UnsupportedFormat("device offers no float or 16/32-bit output".into())
+    })?;
+    let config = offered[index].1.with_sample_rate(actual.sample_rate);
+    Ok((config.config(), config.sample_format(), actual))
 }
 
 fn build_stream<T>(
@@ -151,7 +162,7 @@ impl AudioSink for CpalSink {
         device: Option<&str>,
     ) -> Result<OutputStream, SinkError> {
         let device = self.find_device(device)?;
-        let (config, sample_format) = pick_config(&device, format)?;
+        let (config, sample_format, format) = pick_config(&device, format)?;
         let (mut stream, callback) = new_stream(format, RING_BUFFER);
 
         let cpal_stream = match sample_format {

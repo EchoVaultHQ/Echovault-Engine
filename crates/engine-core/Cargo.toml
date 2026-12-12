@@ -11,6 +11,8 @@ rust-version.workspace = true
 echovault-protocol.workspace = true
 echovault-output.workspace = true
 symphonia = { version = "0.6", default-features = false, features = ["flac", "wav", "mp3", "aac", "isomp4", "ogg", "vorbis", "pcm"] }
+rubato = "1.0.1"
+audioadapter-buffers = "2"
 
 [dev-dependencies]
 md-5 = "0.10"

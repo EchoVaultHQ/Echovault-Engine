@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use echovault_output::{AudioSink, OutputStream, SinkError, StreamFormat};
 use echovault_protocol::{DeviceInfo, ErrorCode, Event};
 
+use crate::convert::Converter;
 use crate::decoder::{DecodeError, Decoder, TrackInfo};
 
 pub type SinkFactory = Box<dyn FnOnce() -> Box<dyn AudioSink> + Send>;
@@ -64,14 +65,18 @@ enum State {
 struct Loaded {
     decoder: Decoder,
     info: TrackInfo,
-    /// Decoded samples not yet accepted by the ring, from `pending_off`.
+    /// File format to device format (channels, sample rate); a no-op when equal.
+    converter: Converter,
+    /// One decoded packet in the file's format, before conversion.
+    raw: Vec<f32>,
+    /// Converted samples (device format) not yet accepted by the ring, from `pending_off`.
     pending: Vec<f32>,
     pending_off: usize,
     /// The decoder has no more packets.
     eof: bool,
     /// Frame index that corresponds to `frames_played() == 0` (the last seek).
     base_frame: u64,
-    /// Frames handed to the ring since the last flush.
+    /// Frames (device rate) handed to the ring since the last flush.
     written_frames: u64,
 }
 
@@ -79,6 +84,8 @@ struct Player {
     sink: Box<dyn AudioSink>,
     device: Option<String>,
     stream: Option<OutputStream>,
+    /// The format the stream was opened for; the device may run another.
+    stream_request: Option<StreamFormat>,
     track: Option<Loaded>,
     state: State,
     volume: f32,
@@ -97,6 +104,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
         sink: factory(),
         device: None,
         stream: None,
+        stream_request: None,
         track: None,
         state: State::Stopped,
         volume: 0.5,
@@ -216,9 +224,35 @@ impl Player {
             Err(e) => return Err(e),
         };
         stream.set_gain(volume_to_gain(self.volume));
+        if stream.format() != format {
+            eprintln!(
+                "engine :: device runs {} Hz x{}, file is {} Hz x{}: converting",
+                stream.format().sample_rate,
+                stream.format().channels,
+                format.sample_rate,
+                format.channels
+            );
+        }
         self.stream = Some(stream);
+        self.stream_request = Some(format);
         self.reported_underruns = 0;
         Ok(())
+    }
+
+    /// A converter from the file's format to whatever the open stream runs.
+    fn make_converter(&self, info: &TrackInfo) -> Result<Converter, String> {
+        let device = self
+            .stream
+            .as_ref()
+            .map(|s| s.format())
+            .ok_or("no output stream")?;
+        Converter::new(
+            StreamFormat {
+                sample_rate: info.sample_rate,
+                channels: info.channels,
+            },
+            device,
+        )
     }
 
     fn load(&mut self, id: Option<u64>, path: &str) {
@@ -243,7 +277,7 @@ impl Player {
             channels: info.channels,
         };
 
-        let reusable = self.stream.as_ref().is_some_and(|s| s.format() == format);
+        let reusable = self.stream.is_some() && self.stream_request == Some(format);
         if reusable {
             if let Some(stream) = &self.stream {
                 stream.flush();
@@ -256,9 +290,19 @@ impl Player {
             }
         }
 
+        let converter = match self.make_converter(&info) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail(id, ErrorCode::DeviceFailed, e);
+                return;
+            }
+        };
+
         self.track = Some(Loaded {
             decoder,
             info,
+            converter,
+            raw: Vec::new(),
             pending: Vec::new(),
             pending_off: 0,
             eof: false,
@@ -295,6 +339,7 @@ impl Player {
             return Ok(());
         };
         track.decoder.seek_frames(frame)?;
+        track.converter.reset();
         track.pending.clear();
         track.pending_off = 0;
         track.eof = false;
@@ -341,9 +386,10 @@ impl Player {
 
         // Reopen on the new device and carry on from where we were.
         if let Some(track) = self.track.as_ref() {
+            let track_info = track.info.clone();
             let format = StreamFormat {
-                sample_rate: track.info.sample_rate,
-                channels: track.info.channels,
+                sample_rate: track_info.sample_rate,
+                channels: track_info.channels,
             };
             let resume_at = self.current_frame();
             self.stream = None;
@@ -351,6 +397,17 @@ impl Player {
                 self.set_state(State::Stopped);
                 self.fail(id, ErrorCode::DeviceFailed, e.to_string());
                 return;
+            }
+            // The new device may run a different format: convert for it.
+            let converter = self.make_converter(&track_info);
+            match (converter, self.track.as_mut()) {
+                (Ok(c), Some(t)) => t.converter = c,
+                (Err(e), _) => {
+                    self.set_state(State::Stopped);
+                    self.fail(id, ErrorCode::DeviceFailed, e);
+                    return;
+                }
+                _ => {}
             }
             if let Err(e) = self.reposition(resume_at) {
                 self.fail(id, ErrorCode::DecodeFailed, e.to_string());
@@ -367,7 +424,10 @@ impl Player {
     fn current_frame(&self) -> u64 {
         match (&self.track, &self.stream) {
             (Some(t), Some(s)) => {
-                let pos = t.base_frame + s.frames_played();
+                // frames_played counts device frames; positions are in file frames.
+                let played = u128::from(s.frames_played()) * u128::from(t.info.sample_rate)
+                    / u128::from(s.format().sample_rate);
+                let pos = t.base_frame + played as u64;
                 t.info.total_frames.map_or(pos, |total| pos.min(total))
             }
             (Some(t), None) => t.base_frame,
@@ -427,7 +487,8 @@ impl Player {
         if !stream.flush_done() {
             return Ok(());
         }
-        let channels = usize::from(track.info.channels);
+        // Frames are counted in the device's format, which is what the ring holds.
+        let channels = usize::from(stream.format().channels);
         loop {
             if track.pending_off < track.pending.len() {
                 let taken = stream.write(&track.pending[track.pending_off..]);
@@ -444,8 +505,19 @@ impl Player {
                 stream.finish();
                 return Ok(());
             }
-            if track.decoder.read(&mut track.pending)?.is_none() {
+            track.raw.clear();
+            let convert_failed = |e: String| DecodeError::Failed(format!("format conversion: {e}"));
+            if track.decoder.read(&mut track.raw)?.is_some() {
+                track
+                    .converter
+                    .process(&track.raw, &mut track.pending)
+                    .map_err(convert_failed)?;
+            } else {
                 track.eof = true;
+                track
+                    .converter
+                    .finish(&mut track.pending)
+                    .map_err(convert_failed)?;
             }
         }
     }
