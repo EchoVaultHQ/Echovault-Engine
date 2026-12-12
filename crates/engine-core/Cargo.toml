@@ -9,3 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 echovault-protocol.workspace = true
+symphonia = { version = "0.6", default-features = false, features = ["flac", "wav", "mp3", "aac", "isomp4", "ogg", "vorbis", "pcm"] }
+
+[dev-dependencies]
+md-5 = "0.10"

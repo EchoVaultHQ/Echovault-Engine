@@ -8,6 +8,9 @@ first (see `docs/PLAN.md`, "Licence rules").
 | --- | --- | --- | --- |
 | serde, serde_json | 1.x | MIT OR Apache-2.0 | Protocol (de)serialisation |
 | rtrb | 0.4 | MIT OR Apache-2.0 | Lock-free ring buffer between player and output |
+| symphonia | 0.6 | MPL-2.0 | Demux + decode: FLAC, WAV, MP3, AAC (M4A), Ogg Vorbis. Unmodified, used as a library |
 | cpal | 0.18 | Apache-2.0 | Shared-mode device output (and its platform bindings: `windows`, `coreaudio-rs`, `alsa`) |
 
-Planned (add when introduced): symphonia (MPL-2.0), rubato (MIT).
+Dev-only (tests, not shipped): md-5 (MIT OR Apache-2.0) for the FLAC bit-exactness check.
+
+Planned (add when introduced): rubato (MIT).

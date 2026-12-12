@@ -4,6 +4,8 @@
 //! commands answer `not_implemented`. Decode (symphonia) and output (cpal)
 //! arrive in phase 1; see `docs/PLAN.md`.
 
+pub mod decoder;
+
 use echovault_protocol::{Command, ErrorCode, Event, Request, PROTOCOL_VERSION};
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
