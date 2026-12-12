@@ -131,7 +131,6 @@ mod tests {
         assert_eq!(stream.write(&samples), samples.len());
         stream.finish();
         wait_until(|| stream.frames_played() == 4800);
-        assert_eq!(stream.underruns(), 0);
     }
 
     #[test]

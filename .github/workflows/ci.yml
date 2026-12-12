@@ -69,7 +69,8 @@ jobs:
       - name: Play a fixture to the null output
         shell: bash
         run: |
-          f="$PWD/crates/engine-core/tests/fixtures/sine_16_44100.flac"
+          # Relative: Git Bash's $PWD (/d/a/...) is not a path the native Windows binary can open.
+          f="crates/engine-core/tests/fixtures/sine_16_44100.flac"
           out=$( (printf '{"id":1,"cmd":"load","path":"%s"}\n{"id":2,"cmd":"play"}\n' "$f"; sleep 2; printf '{"cmd":"shutdown"}\n') | ./target/debug/echovault-engine --null-output)
           echo "$out"
           echo "$out" | grep -q '"event":"track_changed"'
