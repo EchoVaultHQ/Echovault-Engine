@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "echovault-core"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "echovault-output",
  "echovault-protocol",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "echovault-engine"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "echovault-core",
  "echovault-output",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "echovault-output"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "cpal",
  "rtrb",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "echovault-protocol"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde",
  "serde_json",

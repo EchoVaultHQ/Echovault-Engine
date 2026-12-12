@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/engine-protocol", "crates/engine-core", "crates/engine-output", "crates/engine-cli"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/EchoVaultHQ/echovault-engine"
