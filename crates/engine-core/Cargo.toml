@@ -1,0 +1,10 @@
+[package]
+name = "echovault-core"
+description = "Playback engine logic: command handling, decode, output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+echovault-protocol.workspace = true

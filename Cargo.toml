@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine-protocol", "crates/engine-core", "crates/engine-cli"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/EchoVaultHQ/echovault-engine"
+rust-version = "1.78"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+echovault-protocol = { path = "crates/engine-protocol" }
+echovault-core = { path = "crates/engine-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

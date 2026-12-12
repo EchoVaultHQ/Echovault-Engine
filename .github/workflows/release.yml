@@ -1,0 +1,85 @@
+name: Release
+
+# Tag vX.Y.Z to build the engine for every platform and publish a GitHub
+# release with archives, per-file sha256 and engine-manifest.json.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: win32-x64, ext: ".exe" }
+          - { os: macos-latest, target: aarch64-apple-darwin, platform: darwin-arm64, ext: "" }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, platform: linux-x64, ext: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ALSA headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Build
+        run: cargo build --release -p echovault-engine --target ${{ matrix.target }}
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/echovault-engine${{ matrix.ext }}" \
+             "dist/echovault-engine-${{ matrix.platform }}${{ matrix.ext }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.platform }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write manifest and checksums
+        run: |
+          cd dist
+          VERSION="${GITHUB_REF_NAME#v}"
+          {
+            echo "{"
+            echo "  \"version\": \"$VERSION\","
+            echo "  \"protocolVersion\": 1,"
+            echo "  \"baseUrl\": \"https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}\","
+            echo "  \"binaries\": {"
+            first=1
+            for f in echovault-engine-*; do
+              platform="${f#echovault-engine-}"; platform="${platform%.exe}"
+              sha=$(sha256sum "$f" | cut -d' ' -f1)
+              bytes=$(stat -c %s "$f")
+              [ $first -eq 0 ] && echo ","
+              printf '    "%s": { "file": "%s", "sha256": "%s", "bytes": %s }' "$platform" "$f" "$sha" "$bytes"
+              first=0
+            done
+            echo ""
+            echo "  }"
+            echo "}"
+          } > engine-manifest.json
+          sha256sum echovault-engine-* > SHA256SUMS
+          cat engine-manifest.json
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

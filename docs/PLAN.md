@@ -1,0 +1,231 @@
+# EchoVault native audio engine: implementation plan
+
+This is the hand-off document. A new session should be able to read this file,
+`docs/PROTOCOL.md` and the skeleton, then start at the first unchecked task.
+
+- **Engine repo:** `EchoVaultHQ/echovault-engine` (this repo). Rust workspace, ships a single `echovault-engine` binary per platform.
+- **App repo:** `EchoVaultHQ/EchoVault` (Electron + Vue). Spawns the engine as a child process.
+- **Scope decision:** APE is dropped. Formats in scope are listed in section 4.
+
+## 1. Why this exists
+
+Playback today is Chromium's `<audio>` element plus a Web Audio graph
+(`src/frontend/store/player.js` in the app repo). That path cannot do:
+
+| Gap | Cause |
+| --- | --- |
+| ALAC, AIFF, WavPack, DSD | Chromium's bundled ffmpeg does not enable them |
+| True gapless | `<audio>` swaps sources; there is a gap and no encoder-delay trimming |
+| Bit-perfect / exclusive output | Web Audio always runs through the OS shared mixer at one sample rate |
+| Real ReplayGain / R128 | Only a 1.5 s RMS estimate exists |
+
+The engine replaces decode + DSP + output. Everything else (library, DB,
+covers, lyrics, Last.fm, Enhance Studio, UI) stays in the app.
+
+## 2. Architecture
+
+```
+Vue UI -> Pinia player store -> preload (window.api.engine.*) -> main process
+   -> backend/main/engine.js (spawn, supervise, JSON lines) -> echovault-engine
+         stdin:  Request  { id?, cmd, ... }
+         stdout: Event    { event, ... }
+         stderr: logs only (forwarded to electron-log)
+```
+
+Inside the engine:
+
+```
+ control thread (stdin loop) --commands--> player thread
+ player thread: owns decoders, the gapless queue, DSP chain
+   decoder (symphonia / pure-Rust parsers)
+     -> f32/f64 frames -> DSP (gain, EQ, resample only if needed)
+     -> lock-free SPSC ring buffer (rtrb)
+ output thread (audio callback or exclusive-mode loop)
+   pops frames from the ring buffer, never blocks, never allocates
+   counts frames played -> position source of truth
+```
+
+Rules that must hold from phase 1:
+
+- The audio callback never locks, allocates, logs or does I/O. Only the ring buffer and atomics.
+- Position and "ended" come from frames actually handed to the device, not from the decoder.
+- stdout is protocol only. A stray `println!` corrupts the stream. Use `eprintln!`/`log` to stderr.
+- The engine exits when stdin closes, so it never outlives the app.
+- Every protocol change bumps `PROTOCOL_VERSION`; the app refuses a mismatched engine.
+
+## 3. Repository layout
+
+```
+crates/engine-protocol   serde types: Request, Command, Event, ErrorCode (no logic)
+crates/engine-core       Engine: command handling, player thread, decode, DSP
+crates/engine-output     (phase 1+) AudioSink trait and backends, one module per OS API
+crates/engine-cli        main.rs host loop (stdin/stdout), `--null-output`, `--version`
+docs/PLAN.md PROTOCOL.md
+```
+
+Split `engine-output` out of core in phase 1 so platform-specific code and
+`unsafe` stay in one crate.
+
+## 4. Format and library choices
+
+| Need | Choice | Notes |
+| --- | --- | --- |
+| FLAC, WAV, MP3, AAC, ALAC (in `.m4a`), Ogg Vorbis, AIFF | `symphonia` (MPL-2.0) | Enable only the features used. Verify each format against fixtures, do not trust the feature list |
+| Opus | `opus` crate (libopus, BSD) or `symphonia-adapter-libopus` | Symphonia has no Opus decoder. Chromium plays Opus today, so this is a regression risk if skipped |
+| WavPack | libwavpack via FFI (BSD) | No mature pure-Rust decoder. Vendor it as a build-script dependency |
+| DSD (`.dsf`, `.dff`) | Own small parsers + DSD to PCM | Containers are simple. See phase 4 |
+| Output (shared, all OS) | `cpal` (Apache-2.0) | cpal's WASAPI backend is shared mode only |
+| Output (WASAPI exclusive) | `wasapi` crate (MIT) or `windows` crate directly | |
+| Output (CoreAudio exclusive) | `coreaudio-rs` / raw `AudioObject*` calls | Hog mode and nominal sample rate |
+| Output (ALSA direct) | `alsa` crate | `hw:` devices, exact format negotiation |
+| Resampling | `rubato` (MIT) | Used only when the device cannot take the file's rate |
+| Ring buffer | `rtrb` | |
+| Tags / ReplayGain | `lofty` for tags; symphonia metadata for the playback path | |
+
+Every dependency goes into `THIRD_PARTY_LICENSES.md` in the same PR that adds
+it.
+
+### Licence rules
+
+- Engine licence is MIT. Allowed deps: MIT, Apache-2.0, BSD, MPL-2.0 (file-level copyleft, fine as an unmodified dependency).
+- GPL or LGPL code is not added without a written decision here. In particular: do not link FFmpeg.
+- Do not add the Steinberg ASIO SDK until its licence has been read. ASIO is deferred (section 9).
+
+## 5. Phases
+
+Each phase ends with a tagged release (`v0.N.0`) that the app can consume.
+Check boxes as work lands.
+
+### Phase 0: skeleton and CI (done in the first session)
+
+- [x] Cargo workspace, protocol crate, core crate with the handshake, CLI host loop
+- [x] CI: fmt, clippy `-D warnings`, tests on Windows/macOS/Linux, stdio smoke test
+- [x] Release workflow: tag `v*.*.*` builds 3 targets, publishes binaries, `SHA256SUMS`, `engine-manifest.json`
+- [ ] Confirm the first CI run is green (the skeleton was written without a local Rust toolchain; fix any fmt/clippy complaints)
+- [ ] Add `CONTRIBUTING.md` and issue templates if wanted
+
+### Phase 1: decode and shared-mode output (target 2 to 3 weeks)
+
+Engine:
+
+- [ ] `engine-output` crate with `AudioSink` trait: `open(format) -> Sink`, `write(frames)`, `latency()`, `device_list()`. Backends: `cpal` shared and `NullSink` (for CI, selected by `--null-output`)
+- [ ] Decoder wrapper over symphonia: open path, probe, expose `duration`, `sample_rate`, `channels`, `bit_depth`, seekable decode to interleaved `f32`
+- [ ] Player thread: `load`, `play`, `pause`, `stop`, `seek`, `set_volume` (apply the v^3 taper the app uses today)
+- [ ] Ring buffer between player and output; underrun counter exposed in a debug event
+- [ ] Events: `position` about every 100 ms while playing, `track_changed`, `ended`, `error` with a proper `ErrorCode`
+- [ ] `list_devices` and `set_device` (add the command, bump protocol if needed), with `default` fallback when the device disappears
+- [ ] Formats: FLAC, WAV, MP3, AAC/M4A (AAC), Ogg Vorbis. Opus can slip to phase 2 but must land before the native engine becomes the default
+
+Engine tests:
+
+- [ ] Fixture set (a few KB each, committed): 1 s sine for each format and for 16/24-bit, 44.1/48/96 kHz
+- [ ] FLAC bit-exactness: decode and compare the PCM MD5 with the MD5 stored in FLAC STREAMINFO
+- [ ] Seek accuracy: seek to N ms, first frame is within one packet of N
+- [ ] Null-sink end-to-end: `load` then `play` reaches `ended` with the expected frame count
+
+App integration (in `EchoVaultHQ/EchoVault`):
+
+- [ ] Extract a `PlaybackBackend` interface from `src/frontend/store/player.js` (load, play, pause, seek, setVolume, setEq, `onPosition`, `onEnded`, `onError`). Move the current `<audio>` + Web Audio code behind it unchanged (`WebAudioBackend`). Do this first and ship it alone; it must not change behaviour
+- [ ] `src/backend/main/engine.js`: locate the binary, spawn it, do the `hello` handshake, parse lines, restart on crash with backoff, forward stderr to `electron-log` (`"engine :: ..."`), kill on `before-quit`
+- [ ] `register*Handlers` module `engine:*` IPC, `window.api.engine.*` in `src/preload.js`, `EngineBackend` in the renderer
+- [ ] Settings toggle `playback.engine = web | native`, default `web`
+- [ ] Binary location: dev uses `ECHOVAULT_ENGINE_PATH` or downloads via `engine-manifest.json` pinned in the app repo (reuse `src/backend/main/downloader.js`, same pattern as `enhancer-manifest.json`). Packaged builds ship it in `process.resourcesPath/engine/`; update `forge.config.js` and the `closeBundle` copy hook in `vite.main.config.mjs` if the manifest must be copied
+- [ ] Add the engine origin/assets to nothing in the CSP: the engine never touches the renderer, so no CSP change is expected
+- [ ] i18n keys in both `en.json` and `ja.json` for the toggle and engine errors
+- [ ] Tests: mock `window.api.engine` in the frontend project; unit-test `engine.js` against a fake child process
+
+Exit criteria: with `playback.engine = native`, play, pause, seek, skip, volume,
+queue advance and output device switching work on all three OSes for the five
+formats; no regressions with the setting on `web`.
+
+### Phase 2: gapless, more formats, DSP (2 to 3 weeks)
+
+- [ ] Gapless: `set_next` loads a second decoder and pre-decodes about 2 s. On end of track A the player thread keeps pushing frames from B with no flush and no new `open` on the sink
+- [ ] Trim encoder delay and padding: LAME/Xing header for MP3, `iTunSMPB` and edit lists for AAC/ALAC. Check what symphonia exposes (`CodecParameters::delay` / `padding`) and fill gaps ourselves
+- [ ] Format change between tracks (rate or channel count): shared mode reconfigures or resamples (document the unavoidable micro-gap if the device must reopen)
+- [ ] Formats: ALAC, AIFF, Opus, WavPack
+- [ ] DSP chain in the engine, ported from the app: 10-band peaking EQ (same band centres and presets as `src/frontend/utils`), master gain, in `f64` internally
+- [ ] ReplayGain: read `REPLAYGAIN_TRACK_GAIN/ALBUM_GAIN/PEAK` tags, apply with clipping protection; `set_replaygain { mode: off | track | album, preamp_db }`
+- [ ] EBU R128 loudness scan (`ebur128` crate, MIT) as an on-demand command the scanner can call to fill missing ReplayGain
+- [ ] App: switch the EQ and normalization UI to send commands when the native engine is active; keep Web Audio path for `web`
+- [ ] Gapless tests: two sine files whose phase continues across the boundary; assert no discontinuity larger than one sample step in the output stream. MP3 with LAME padding must come out sample-accurate
+- [ ] ALAC in the app: remove it from the "cannot play" notes in README and `audioFormats.js` once the native engine is default, and extend `AUDIO_FORMATS` (`.aif`, `.aiff`, `.wv`, `.dsf`, `.dff`) behind the engine capability flag, not unconditionally (the `web` backend still can't play them)
+
+Exit criteria: an album with gapless tracks (a live album or a DJ mix) plays
+with no audible gap; ALAC/AIFF/WavPack/Opus play; EQ and ReplayGain work.
+
+### Phase 3: exclusive and bit-perfect output (3 to 4 weeks, the hard part)
+
+Add `set_output { device, mode: shared | exclusive, ... }`, an `output_info`
+event (device, mode, actual sample rate, bit depth, channel count), and a
+`device_list` with capabilities.
+
+- [ ] **Windows:** WASAPI exclusive in event-driven mode. Enumerate supported formats with `IsFormatSupported`, pick the file's native rate and bit depth (16/24/32-bit integer containers), no resampling when supported. Handle device invalidation and the device being held by another app
+- [ ] **macOS:** CoreAudio. Set the nominal sample rate and physical format to match the file, take hog mode for exclusive. Restore the previous rate and release hog mode on stop, pause timeout and process exit (including a crash: set a restore on next launch)
+- [ ] **Linux:** ALSA `hw:` direct access with exact format negotiation and `snd_pcm_hw_params` failure reporting. PipeWire and PulseAudio stay shared mode through cpal; document that bit-perfect needs `hw:`
+- [ ] Output `AudioSink` implementations take `f64`/`i32` frames and dither only when reducing bit depth; a `bit_perfect` mode disables the DSP chain (volume, EQ) and says so in `output_info`
+- [ ] Sample-rate switching between tracks: close and reopen exclusive streams, mute before the switch to avoid pops
+- [ ] Manual hardware test matrix recorded in `docs/HARDWARE.md`: at least one USB DAC per OS, the built-in output, Bluetooth (shared only)
+- [ ] App: output settings page with mode, device, and an "Output: 96 kHz / 24-bit / exclusive" line in the player bar
+- [ ] CI cannot test drivers. Unit-test format negotiation with a fake device capability table; test the real thing by hand and record the result
+
+Exit criteria: on each OS, a 96 kHz/24-bit FLAC plays in exclusive mode with the
+device showing 96 kHz/24-bit, and returning to shared mode restores the system.
+
+### Phase 4: DSD and extras
+
+- [ ] `.dsf` and `.dff` parsers (DSD64/128/256), seek, metadata (ID3 in DSF)
+- [ ] DoP packing (24-bit PCM carrier at DSD rate / 16 with 0x05/0xFA markers) for DACs that support it. Only valid in exclusive mode with no DSP; add `dop` to `output_info`
+- [ ] DSD to PCM fallback with a decimation FIR for shared mode or DACs without DoP
+- [ ] CUE sheet support (single-file albums): parse `.cue`, expose virtual tracks with start/end offsets. Needs scanner and DB changes in the app (a track row per cue entry with an offset)
+- [ ] Spectrum / waveform feed: `analysis` command that returns an overview waveform and optionally streams FFT bins
+- [ ] DR meter, ABX comparator (needs two synchronised sinks or fast switching), audio integrity check (decode full file, compare against FLAC MD5)
+- [ ] Revisit ASIO and Windows ARM
+
+## 6. Protocol evolution
+
+`docs/PROTOCOL.md` is the contract. When adding a command or event:
+
+1. Update `crates/engine-protocol` and its round-trip tests.
+2. Update `docs/PROTOCOL.md`.
+3. Additive change (new optional field, new command): keep `PROTOCOL_VERSION`. Breaking change: bump it.
+4. The app's `engine.js` checks `ready.protocol_version` and the manifest's `protocolVersion` before using a binary.
+
+## 7. Release and distribution
+
+- Tag `vX.Y.Z` in this repo. `release.yml` builds `win32-x64`, `darwin-arm64`, `linux-x64`, uploads the binaries, `SHA256SUMS` and `engine-manifest.json`.
+- A tag with a hyphen (`v0.2.0-beta.1`) is published as a prerelease.
+- The app repo pins a version by copying that manifest (`engine-manifest.json` at the app repo root), the same way `enhancer-manifest.json` works for the enhancer. Bumping the engine in the app is a one-file PR.
+- macOS binaries are unsigned. The app is unsigned too (see the README's first-launch note). When the app gets signed, sign the engine in the same step.
+- Not built yet: `aarch64-pc-windows-msvc`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`. Add to the matrix in `release.yml` when there is demand (Linux ARM needs cross-compiled ALSA).
+
+## 8. Testing strategy
+
+| Level | What | Where |
+| --- | --- | --- |
+| Unit | Protocol round trips, command handling, DSP maths, format negotiation tables | `cargo test`, every push, 3 OSes |
+| Decode | Fixtures per format, FLAC MD5 check, seek accuracy | CI, no audio device needed |
+| Pipeline | Null sink end to end, gapless continuity | CI |
+| stdio | Real binary handshake | `smoke` job in `ci.yml` |
+| Hardware | Exclusive mode on real DACs | Manual, `docs/HARDWARE.md` |
+| App | Fake child process for `engine.js`, mocked `window.api.engine` | App repo (vitest) |
+
+Keep `RUSTFLAGS=-D warnings` and clippy clean from the start.
+
+## 9. Risks and open questions
+
+- **cpal does not do WASAPI exclusive.** Phase 3 therefore writes its own Windows and macOS sinks. Budget for it; do not assume cpal will grow the feature.
+- **Opus and WavPack need C libraries.** That affects the cross-compile matrix and licence file. Decide between FFI and waiting for pure-Rust options at the start of phase 2.
+- **Gapless across sample-rate changes** cannot be fully gapless on exclusive devices. Document it instead of promising it.
+- **Crash safety for CoreAudio hog mode and rate changes.** Needs a restore-on-next-launch path.
+- **Process boundary latency.** Control latency over a pipe is fine (a few ms). Audio never crosses it. If the UI needs live visualisation, send decimated data at about 30 Hz, never raw frames.
+- **Two engines to maintain** until `web` is retired. Keep `web` as the fallback for at least two releases after `native` becomes the default.
+- **ASIO** is deferred: needs the SDK licence and a Windows-only code path, and WASAPI exclusive covers most users.
+- **Open:** do we want the engine usable headless by `EchoVault-CLI`? The protocol already allows it; decide before phase 3.
+
+## 10. Conventions
+
+- Rust 2021, stable toolchain, `cargo fmt` and clippy clean.
+- No `unwrap()`/`expect()` on paths driven by user files or devices; map to `ErrorCode`.
+- `unsafe` only in `engine-output` platform modules, each block with a `// SAFETY:` comment.
+- Commit messages follow the app repo style: `feat(engine): ...`, `fix(output): ...`, `chore(ci): ...`.
