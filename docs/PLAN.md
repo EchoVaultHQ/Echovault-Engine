@@ -143,7 +143,7 @@ formats; no regressions with the setting on `web`.
 ### Phase 2: gapless, more formats, DSP (2 to 3 weeks)
 
 - [ ] Gapless: `set_next` loads a second decoder and pre-decodes about 2 s. On end of track A the player thread keeps pushing frames from B with no flush and no new `open` on the sink
-- [ ] Trim encoder delay and padding: LAME/Xing header for MP3, `iTunSMPB` and edit lists for AAC/ALAC. Check what symphonia exposes (`CodecParameters::delay` / `padding`) and fill gaps ourselves
+- [x] Trim encoder delay and padding. Measured on the fixtures: symphonia 0.6 already trims MP3 (LAME/Xing) and Vorbis to the exact frame count; Opus is handled in the decoder (pre-skip). It does **not** apply MP4 gapless data, so `engine-core/src/mp4_gapless.rs` reads `iTunSMPB` and the track's edit list (`elst`) and the decoder drops the priming and padding for AAC. `iTunSMPB` wins over the edit list; several edits or empty edits are ignored rather than guessed at. AAC seeks decode 2048 frames of pre-roll. Fixtures `sine_44100_elst.m4a` and `sine_44100_smpb.m4a` are the PyAV file with its container patched. Still to do with ALAC: it uses the same container, so the same code applies once the decoder is enabled. Not covered: AAC in non-MP4 containers (raw ADTS has no gapless data)
 - [ ] Format change between tracks (rate or channel count): shared mode reconfigures or resamples (document the unavoidable micro-gap if the device must reopen)
 - [ ] Formats: ALAC, AIFF, WavPack
 - [ ] DSP chain in the engine, ported from the app: 10-band peaking EQ (same band centres and presets as `src/frontend/utils`), master gain, in `f64` internally

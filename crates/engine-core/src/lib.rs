@@ -6,6 +6,7 @@
 
 pub mod convert;
 pub mod decoder;
+pub mod mp4_gapless;
 mod player;
 
 use std::sync::mpsc::{self, Sender};

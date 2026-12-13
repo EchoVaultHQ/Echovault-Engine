@@ -272,6 +272,17 @@ fn the_output_receives_exactly_the_decoders_samples() {
 }
 
 #[test]
+fn an_m4a_with_gapless_data_plays_exactly_its_audio() {
+    // 1024 frames of AAC priming and 478 of padding are in the stream; neither
+    // reaches the output, so the next track can follow with no gap.
+    let (mut h, captured) = capture_harness();
+    h.load("sine_44100_smpb.m4a");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    assert_eq!(captured.lock().unwrap().len(), 22_050);
+}
+
+#[test]
 fn opus_plays_through_with_the_right_length() {
     let (mut h, captured) = capture_harness();
     h.load("stereo_48000.opus");
