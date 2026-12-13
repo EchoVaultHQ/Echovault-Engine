@@ -114,6 +114,7 @@ Engine:
 - [x] Ring buffer between player and output; underrun counter exposed in a debug event
 - [x] Events: `position` about every 100 ms while playing, `track_changed`, `ended`, `error` with a proper `ErrorCode`
 - [x] `list_devices` and `set_device` (add the command, bump protocol if needed), with `default` fallback when the device disappears
+- [x] Format negotiation and conversion: when the device cannot take the file's format, open the closest one and remix channels / resample with `rubato` (`engine-core/src/convert.rs`, `engine-output/src/negotiate.rs`). Verified with restricted-device tests; the resampler has not yet run on real hardware (needs a device without the file's rate)
 - [x] Formats: FLAC, WAV, MP3, AAC/M4A (AAC), Ogg Vorbis (each verified against a fixture). Opus can slip to phase 2 but must land before the native engine becomes the default
 
 Engine tests:

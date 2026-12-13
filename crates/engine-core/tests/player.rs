@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use echovault_core::decoder::Decoder;
 use echovault_core::Engine;
+use echovault_output::negotiate::{choose, FormatRange};
 use echovault_output::{
     new_stream, AudioSink, DeviceDesc, NullSink, OutputStream, Pace, SinkError, StreamFormat,
 };
@@ -26,6 +27,8 @@ fn fixture(name: &str) -> String {
 /// A sink that pulls as fast as it can and keeps every sample it was given.
 struct CaptureSink {
     captured: Arc<Mutex<Vec<f32>>>,
+    /// A device that only takes these formats (with this native one).
+    restricted: Option<(Vec<FormatRange>, StreamFormat)>,
 }
 
 struct StopOnDrop(Arc<AtomicBool>);
@@ -45,6 +48,14 @@ impl AudioSink for CaptureSink {
     }
 
     fn open(&mut self, format: StreamFormat, _: Option<&str>) -> Result<OutputStream, SinkError> {
+        let format = match &self.restricted {
+            None => format,
+            Some((ranges, native)) => {
+                choose(format, Some(*native), ranges)
+                    .ok_or_else(|| SinkError::UnsupportedFormat("nothing on offer".into()))?
+                    .1
+            }
+        };
         let (mut stream, mut callback) = new_stream(format, Duration::from_millis(200));
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -226,11 +237,19 @@ fn decode_file(name: &str) -> Vec<f32> {
 }
 
 fn capture_harness() -> (Harness, Arc<Mutex<Vec<f32>>>) {
+    capture_harness_on(None)
+}
+
+/// A harness whose device only accepts `ranges` and natively runs `native`.
+fn capture_harness_on(
+    restricted: Option<(Vec<FormatRange>, StreamFormat)>,
+) -> (Harness, Arc<Mutex<Vec<f32>>>) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let sink_capture = captured.clone();
     let mut h = Harness::with_sink(move || {
         Box::new(CaptureSink {
             captured: sink_capture,
+            restricted,
         })
     });
     let id = h.send(Command::SetVolume { volume: 1.0 });
@@ -429,4 +448,148 @@ fn handshake_and_housekeeping_still_work() {
     assert_eq!(h.next(), Event::Pong);
     h.send(Command::SetNext { path: None });
     assert_eq!(Harness::error_code(&h.next()), ErrorCode::NotImplemented);
+}
+
+// --- devices that cannot take the file's format -------------------------------
+
+/// A stereo-only device running at 48 kHz, like many laptop outputs.
+fn stereo_48k() -> Option<(Vec<FormatRange>, StreamFormat)> {
+    Some((
+        vec![FormatRange {
+            channels: 2,
+            min_rate: 48_000,
+            max_rate: 48_000,
+        }],
+        StreamFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+    ))
+}
+
+fn positions(events: &[Event]) -> Vec<(u64, u64)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Position {
+                position_ms,
+                duration_ms,
+            } => Some((*position_ms, *duration_ms)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_mono_44k1_file_plays_on_a_stereo_48k_device() {
+    let (mut h, captured) = capture_harness_on(stereo_48k());
+    h.load("sine_16_44100.flac");
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+    assert!(
+        events.iter().all(|e| !matches!(e, Event::Error { .. })),
+        "{events:?}"
+    );
+
+    let got = captured.lock().unwrap();
+    assert_eq!(got.len(), 24_000 * 2, "0.5 s of stereo at 48 kHz");
+    assert!(got.chunks(2).all(|f| f[0] == f[1]), "mono is on both sides");
+    let peak = got.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(
+        (peak - 0.5).abs() < 0.02,
+        "level survives conversion: {peak}"
+    );
+}
+
+#[test]
+fn position_stays_in_the_files_terms_on_a_converting_device() {
+    // Real-time pacing, so position events are actually produced.
+    let (ranges, native) = stereo_48k().unwrap();
+    let mut h =
+        Harness::with_sink(move || Box::new(NullSink::restricted(Pace::Realtime, ranges, native)));
+    h.load("sine_16_44100.flac");
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+
+    let reports = positions(&events);
+    assert!(reports.len() >= 3, "{reports:?}");
+    // Duration is the file's 500 ms and position never runs past it, even
+    // though the device counts 48 kHz frames.
+    assert!(
+        reports.iter().all(|(p, d)| *d == 500 && *p <= 500),
+        "{reports:?}"
+    );
+    assert!(reports.windows(2).all(|w| w[0].0 <= w[1].0), "{reports:?}");
+    assert!(reports.last().unwrap().0 >= 300, "{reports:?}");
+}
+
+#[test]
+fn a_96k_24_bit_file_is_resampled_for_a_48k_device() {
+    let (mut h, captured) = capture_harness_on(stereo_48k());
+    h.load("sine_24_96000.flac");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    assert_eq!(captured.lock().unwrap().len(), 24_000 * 2);
+}
+
+#[test]
+fn stereo_on_a_mono_device_is_averaged() {
+    let mono_44k = (
+        vec![FormatRange {
+            channels: 1,
+            min_rate: 44_100,
+            max_rate: 44_100,
+        }],
+        StreamFormat {
+            sample_rate: 44_100,
+            channels: 1,
+        },
+    );
+    let (mut h, captured) = capture_harness_on(Some(mono_44k));
+    h.load("stereo_16_44100.flac");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+
+    let want = decode_file("stereo_16_44100.flac");
+    let got = captured.lock().unwrap();
+    assert_eq!(got.len(), want.len() / 2);
+    for (g, f) in got.iter().zip(want.chunks(2)) {
+        assert!((g - (f[0] + f[1]) / 2.0).abs() < 1e-6, "{g} vs {f:?}");
+    }
+}
+
+#[test]
+fn seeking_and_position_work_through_a_converting_stream() {
+    let (mut h, captured) = capture_harness_on(stereo_48k());
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::Seek { position_ms: 250 });
+    h.expect_ack(id);
+    assert_eq!(
+        h.next(),
+        Event::Position {
+            position_ms: 250,
+            duration_ms: 500
+        }
+    );
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+
+    // The second half: 250 ms at 48 kHz stereo, within a resampler chunk of exact.
+    let frames = captured.lock().unwrap().len() / 2;
+    assert!(frames.abs_diff(12_000) <= 8, "{frames} frames");
+}
+
+#[test]
+fn a_track_can_be_replayed_after_conversion() {
+    let (mut h, captured) = capture_harness_on(stereo_48k());
+    h.load("sine_16_44100.flac");
+    for _ in 0..2 {
+        h.send(Command::Play);
+        h.until(|e| *e == Event::Ended);
+    }
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        2 * 24_000 * 2,
+        "both passes full length"
+    );
 }

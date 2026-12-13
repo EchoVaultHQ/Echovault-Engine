@@ -56,7 +56,7 @@ Playback semantics:
 - `seek` past the end is clamped; if playing, the track ends.
 - `set_device` while a track is loaded reopens the output and carries on from the same position. If the chosen device later disappears, the engine falls back to the system default (logged on stderr).
 - Volume is applied by the engine as `volume^3`.
-- Output formats: the device must accept the file's sample rate and channel count in shared mode. Otherwise `load` fails with `device_failed` (resampling arrives with phase 2).
+- Output formats: the engine opens the device with the file's rate and channel count when it can. Otherwise it opens the closest format on offer (keeping the rate if possible, then stereo) and converts: mono is duplicated to both sides, surround is downmixed to stereo (LFE dropped, no clipping), and a different sample rate is resampled. `position_ms` and `duration_ms` always describe the file, not the device. `load` fails with `device_failed` only when the device offers no usable format.
 
 ## Events
 

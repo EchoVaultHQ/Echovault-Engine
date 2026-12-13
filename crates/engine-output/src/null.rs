@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::negotiate::{choose, FormatRange};
 use crate::{
     new_stream, AudioSink, DeviceDesc, OutputCallback, OutputStream, SinkError, StreamFormat,
 };
@@ -22,11 +23,28 @@ pub enum Pace {
 /// a real device, so the player behaves identically, with no sound card.
 pub struct NullSink {
     pace: Pace,
+    /// `None` accepts any format as is, like an ideal device.
+    ranges: Option<Vec<FormatRange>>,
+    default_format: Option<StreamFormat>,
 }
 
 impl NullSink {
     pub fn new(pace: Pace) -> Self {
-        NullSink { pace }
+        NullSink {
+            pace,
+            ranges: None,
+            default_format: None,
+        }
+    }
+
+    /// Behave like a device that only takes `ranges`, with `default_format`
+    /// as its native format. For testing format conversion without hardware.
+    pub fn restricted(pace: Pace, ranges: Vec<FormatRange>, default_format: StreamFormat) -> Self {
+        NullSink {
+            pace,
+            ranges: Some(ranges),
+            default_format: Some(default_format),
+        }
     }
 }
 
@@ -88,6 +106,16 @@ impl AudioSink for NullSink {
             None | Some(NULL_DEVICE_ID) => {}
             Some(other) => return Err(SinkError::DeviceNotFound(other.to_string())),
         }
+        let format = match &self.ranges {
+            None => format,
+            Some(ranges) => {
+                choose(format, self.default_format, ranges)
+                    .ok_or_else(|| {
+                        SinkError::UnsupportedFormat("null device offers no formats".into())
+                    })?
+                    .1
+            }
+        };
         let (mut stream, callback) = new_stream(format, Duration::from_millis(500));
         let stop = Arc::new(AtomicBool::new(false));
         let pace = self.pace;
@@ -195,6 +223,25 @@ mod tests {
         let mut out = [0.0f32; 8];
         assert_eq!(cb.fill(&mut out), 4);
         assert_eq!(out, [0.5; 8]);
+    }
+
+    #[test]
+    fn a_restricted_device_opens_the_closest_format() {
+        let ranges = vec![FormatRange {
+            channels: 2,
+            min_rate: 48_000,
+            max_rate: 48_000,
+        }];
+        let native = StreamFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let mut sink = NullSink::restricted(Pace::Unpaced, ranges, native);
+        let mono_44k = StreamFormat {
+            sample_rate: 44_100,
+            channels: 1,
+        };
+        assert_eq!(sink.open(mono_44k, None).unwrap().format(), native);
     }
 
     #[test]

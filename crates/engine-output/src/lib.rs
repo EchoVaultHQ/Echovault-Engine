@@ -10,6 +10,7 @@
 //! platform-independent Rust, so it is tested in CI without a sound card.
 
 mod callback;
+pub mod negotiate;
 mod null;
 mod stream;
 
@@ -66,6 +67,12 @@ pub trait AudioSink {
 
     /// Open `device` (`None` = the system default) for `format`. The stream
     /// starts paused; call [`OutputStream::set_playing`].
+    ///
+    /// If the device cannot take `format` as is, the sink opens the closest
+    /// format it can (see [`negotiate`]) and the returned stream's
+    /// [`format`](OutputStream::format) says what it is. The caller must
+    /// convert its audio to that, not to the one it asked for. It is an error
+    /// only when nothing usable is on offer.
     fn open(
         &mut self,
         format: StreamFormat,
