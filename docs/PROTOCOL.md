@@ -44,6 +44,7 @@ backend.
 | `play` / `pause` / `stop` | | `ack` | implemented |
 | `seek` | `position_ms` | `ack`, then one `position` | implemented |
 | `set_volume` | `volume` (0.0 to 1.0, linear; engine applies the taper) | `ack` | implemented |
+| `set_replaygain` | `mode` (`off`, `track`, `album`), `preamp_db` (optional, default 0, clamped to ±15) | `ack`, or `error` `bad_request` for a non-finite preamp | implemented |
 | `set_eq` | `gains_db` (exactly 10 numbers, dB, for 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16 kHz; clamped to ±24) | `ack`, or `error` `bad_request` for the wrong count | implemented |
 | `set_next` | `path` or `null` | `ack` / `error` (same codes as `load`; `bad_request` if nothing is loaded) | implemented |
 
@@ -57,6 +58,12 @@ Playback semantics:
 - `seek` past the end is clamped; if playing, the track ends.
 - `set_device` while a track is loaded reopens the output and carries on from the same position. If the chosen device later disappears, the engine falls back to the system default (logged on stderr).
 - Volume is applied by the engine as `volume^3`.
+- ReplayGain: the engine reads the loudness tags a file carries and scales the audio by them, before the equaliser: `REPLAYGAIN_TRACK_GAIN`/`_PEAK`/`_ALBUM_GAIN`/`_ALBUM_PEAK` (Vorbis comments in FLAC and Ogg, ID3v2 `TXXX` in MP3, iTunes free-form atoms in M4A), and `R128_TRACK_GAIN`/`R128_ALBUM_GAIN` in Opus (Q7.8 dB against -23 LUFS, converted to the ReplayGain reference by adding 5 dB; `REPLAYGAIN_*` wins when a file has both). Rules:
+  - `track` follows the track tags and falls back to the album ones; `album` the other way round. A file without either plays unchanged, the preamp included. `preamp_db` is added to a tagged gain.
+  - If the file states its peak and the gain would take it past full scale, the gain is cut so that the peak reaches exactly full scale. Cuts are never limited. Without a stated peak, the gain is applied as tagged.
+  - Whatever happens, output that would exceed full scale is clamped to it when a boost is in play (ReplayGain above 1, or the equaliser). This is a hard clamp, not a limiter: a sound at the edge can distort. Flat, unboosted audio is never touched.
+  - Each track of a gapless pair gets its own gain; the change is a step at the join. A `set_replaygain` while a track plays glides over about 10 ms.
+  - The engine logs `replaygain +/-X dB on PATH` to stderr when it starts a track at a gain other than 0. It does not measure loudness: for files without tags the loudness scan is a separate command.
 - Equaliser: ten peaking filters in series (Q 1.4, the RBJ cookbook coefficients that the Web Audio spec uses), so a preset sounds the same here as in the app's Web Audio path. It runs after the converter and before volume, at the device's rate. Gains glide to a new value over about 10 ms (no click), and all zeros is an exact bypass, bit for bit. The gains belong to the engine, not to a track: they persist across `load`, `set_next` joins and `set_device`. A change reaches the sound after the audio already buffered, up to about 500 ms. A band at or above half the device's sample rate is left flat.
 - Gapless: `set_next` queues one track behind the loaded one. The engine opens it at once, so errors come back on the `set_next` itself, and decodes about two seconds ahead. When the loaded track has been played out, the same output stream carries on with the queued one (no flush, no reopen): `track_changed` is sent when the device reaches the join, not when it is decoded, `position` then counts from the start of the new track with its `duration_ms`, and `ended` is sent only after the last track. The app should queue the next one when it sees `track_changed`. Rules:
   - The queued file may have any format: it is converted (channels, sample rate) to the format the output is already running, so a change between tracks needs no reopen. In shared mode that means a 44.1 kHz track after a 96 kHz one is resampled to 96 kHz.

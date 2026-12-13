@@ -48,12 +48,32 @@ pub enum Command {
     SetEq {
         gains_db: Vec<f32>,
     },
+    /// Level tracks by the loudness tags they carry (`REPLAYGAIN_*`, or `R128_*`
+    /// for Opus). `preamp_db` is added to a tagged track's gain (clamped to
+    /// ±15); untagged tracks play unchanged. A track that states its peak is
+    /// never pushed past full scale.
+    #[serde(rename = "set_replaygain")]
+    SetReplayGain {
+        mode: ReplayGainMode,
+        #[serde(default)]
+        preamp_db: f32,
+    },
     ListDevices,
     /// Switch output device; `None` selects the system default.
     SetDevice {
         device: Option<String>,
     },
     Shutdown,
+}
+
+/// Which ReplayGain tags `set_replaygain` follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayGainMode {
+    #[default]
+    Off,
+    Track,
+    Album,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +131,46 @@ pub struct DeviceInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsp_commands_have_the_wire_names_the_docs_give() {
+        let eq: Request =
+            serde_json::from_str(r#"{"id":1,"cmd":"set_eq","gains_db":[6,5,4,2,0,0,0,0,0,0]}"#)
+                .unwrap();
+        assert_eq!(
+            eq.command,
+            Command::SetEq {
+                gains_db: vec![6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }
+        );
+
+        let rg: Request =
+            serde_json::from_str(r#"{"cmd":"set_replaygain","mode":"album","preamp_db":-2.5}"#)
+                .unwrap();
+        assert_eq!(
+            rg.command,
+            Command::SetReplayGain {
+                mode: ReplayGainMode::Album,
+                preamp_db: -2.5
+            }
+        );
+        // The preamp is optional.
+        let rg: Request = serde_json::from_str(r#"{"cmd":"set_replaygain","mode":"off"}"#).unwrap();
+        assert_eq!(
+            rg.command,
+            Command::SetReplayGain {
+                mode: ReplayGainMode::Off,
+                preamp_db: 0.0
+            }
+        );
+        // And it serialises back to the same name.
+        let json = serde_json::to_string(&rg).unwrap();
+        assert!(json.contains(r#""cmd":"set_replaygain""#), "{json}");
+        // An unknown mode is refused, not guessed.
+        assert!(
+            serde_json::from_str::<Request>(r#"{"cmd":"set_replaygain","mode":"loud"}"#).is_err()
+        );
+    }
 
     #[test]
     fn request_round_trips_with_id() {

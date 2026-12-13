@@ -9,6 +9,7 @@ pub mod decoder;
 pub mod dsp;
 pub mod mp4_gapless;
 mod player;
+pub mod replaygain;
 
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
@@ -108,6 +109,24 @@ impl Engine {
                         code: ErrorCode::BadRequest,
                         message: format!("gains_db must be {} finite numbers", dsp::EQ_BAND_COUNT),
                     }),
+                }
+            }
+            Command::SetReplayGain { mode, preamp_db } => {
+                if preamp_db.is_finite() {
+                    self.forward(
+                        id,
+                        Msg::SetReplayGain {
+                            id,
+                            mode,
+                            preamp_db,
+                        },
+                    );
+                } else {
+                    self.emit(Event::Error {
+                        id,
+                        code: ErrorCode::BadRequest,
+                        message: "preamp_db must be a finite number".into(),
+                    });
                 }
             }
             Command::ListDevices => self.forward(id, Msg::ListDevices { id }),

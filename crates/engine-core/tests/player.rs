@@ -1108,9 +1108,10 @@ fn a_chain_of_three_tracks_can_be_queued_one_at_a_time() {
 
 // ---- equaliser ----------------------------------------------------------
 
-/// The exact response, in dB, of a +12 dB peaking filter at 500 Hz (Q 1.4,
-/// 44.1 kHz) at 440 Hz.
-const EQ_440_AT_500_PLUS_12: f64 = 10.338;
+/// The exact response, in dB, of a +6 dB peaking filter at 500 Hz (Q 1.4,
+/// 44.1 kHz) at 440 Hz, worked out separately with numpy. (+6 dB keeps the
+/// 0.5-amplitude test tone under full scale; +12 would clip.)
+const EQ_440_AT_500_PLUS_6: f64 = 5.277;
 
 fn eq_gains(band: usize, db: f32) -> Vec<f32> {
     let mut g = vec![0.0; 10];
@@ -1138,14 +1139,14 @@ fn a_flat_equaliser_leaves_the_audio_bit_for_bit() {
 
 #[test]
 fn the_equaliser_changes_the_sound_by_the_set_gain() {
-    // 440 Hz is inside the 500 Hz band (Q 1.4), so +12 dB there lifts it by
-    // 10.338 dB: the magnitude of the RBJ peaking filter at that frequency,
+    // 440 Hz is inside the 500 Hz band (Q 1.4), so +6 dB there lifts it by
+    // 5.277 dB: the magnitude of the RBJ peaking filter at that frequency,
     // worked out separately with numpy. Set after load, before play, to check
     // the order does not matter.
     let (mut h, captured) = capture_harness();
     h.load("sine_16_44100.flac");
     let id = h.send(Command::SetEq {
-        gains_db: eq_gains(4, 12.0),
+        gains_db: eq_gains(4, 6.0),
     });
     h.expect_ack(id);
     h.send(Command::Play);
@@ -1157,7 +1158,7 @@ fn the_equaliser_changes_the_sound_by_the_set_gain() {
     // After the 10 ms glide and the filter's settling.
     let db = 20.0 * (rms(&got[8_000..]) / rms(&want[8_000..])).log10();
     assert!(
-        (db - EQ_440_AT_500_PLUS_12).abs() < 0.1,
+        (db - EQ_440_AT_500_PLUS_6).abs() < 0.1,
         "lifted by {db:.3} dB"
     );
     // A band elsewhere does nothing to this tone.
@@ -1252,7 +1253,7 @@ fn the_equaliser_carries_through_a_gapless_join_without_a_click() {
 fn a_new_device_keeps_the_gains() {
     let (mut h, captured) = capture_harness();
     let id = h.send(Command::SetEq {
-        gains_db: eq_gains(4, 12.0),
+        gains_db: eq_gains(4, 6.0),
     });
     h.expect_ack(id);
     h.load("sine_16_44100.flac");
@@ -1264,7 +1265,183 @@ fn a_new_device_keeps_the_gains() {
     let got = captured.lock().unwrap();
     let db = 20.0 * (rms(&got[8_000..]) / rms(&want[8_000..])).log10();
     assert!(
-        (db - EQ_440_AT_500_PLUS_12).abs() < 0.1,
+        (db - EQ_440_AT_500_PLUS_6).abs() < 0.1,
         "lifted by {db:.3} dB"
+    );
+}
+
+// ---- ReplayGain ---------------------------------------------------------
+
+use echovault_protocol::ReplayGainMode;
+
+fn rg(h: &mut Harness, mode: ReplayGainMode, preamp_db: f32) {
+    let id = h.send(Command::SetReplayGain { mode, preamp_db });
+    h.expect_ack(id);
+}
+
+/// Play `name` to its end and return what the sink got.
+fn played_with(name: &str, mode: ReplayGainMode, preamp_db: f32) -> Vec<f32> {
+    let (mut h, captured) = capture_harness();
+    rg(&mut h, mode, preamp_db);
+    h.load(name);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let got = captured.lock().unwrap().clone();
+    got
+}
+
+fn assert_scaled(got: &[f32], plain: &[f32], gain_db: f32, what: &str) {
+    assert_eq!(got.len(), plain.len(), "{what}: length");
+    let g = 10f32.powf(gain_db / 20.0);
+    let worst = got
+        .iter()
+        .zip(plain)
+        .map(|(a, b)| (a - b * g).abs())
+        .fold(0.0, f32::max);
+    assert!(worst < 1e-6, "{what}: off by {worst} from {gain_db} dB");
+}
+
+#[test]
+fn replaygain_off_leaves_a_tagged_file_untouched() {
+    let got = played_with("sine_16_44100_rg.flac", ReplayGainMode::Off, 0.0);
+    assert!(got == decode_file("sine_16_44100_rg.flac"));
+}
+
+#[test]
+fn track_and_album_modes_apply_their_own_tag() {
+    let plain = decode_file("sine_16_44100_rg.flac");
+    let track = played_with("sine_16_44100_rg.flac", ReplayGainMode::Track, 0.0);
+    assert_scaled(&track, &plain, -6.5, "track");
+    let album = played_with("sine_16_44100_rg.flac", ReplayGainMode::Album, 0.0);
+    assert_scaled(&album, &plain, -3.0, "album");
+}
+
+#[test]
+fn the_preamp_adds_to_the_tagged_gain() {
+    let plain = decode_file("sine_16_44100_rg.flac");
+    let got = played_with("sine_16_44100_rg.flac", ReplayGainMode::Track, 3.0);
+    assert_scaled(&got, &plain, -3.5, "track +3 dB preamp");
+}
+
+#[test]
+fn an_untagged_file_plays_unchanged_in_every_mode() {
+    let plain = decode_file("sine_16_44100.flac");
+    for mode in [ReplayGainMode::Track, ReplayGainMode::Album] {
+        assert!(
+            played_with("sine_16_44100.flac", mode, 6.0) == plain,
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stated_peak_stops_the_gain_short_of_clipping() {
+    // Tagged +12 dB with a peak of 0.5: only 2.0x (+6.02 dB) is allowed, so the
+    // loudest sample ends at exactly full scale.
+    let plain = decode_file("sine_16_44100_rg_loud.flac");
+    let got = played_with("sine_16_44100_rg_loud.flac", ReplayGainMode::Track, 0.0);
+    assert_scaled(&got, &plain, 6.0206, "limited gain");
+    let peak = got.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(peak <= 1.0, "peak {peak}");
+    // Album mode with no album tag falls back to the track gain.
+    let album = played_with("sine_16_44100_rg_loud.flac", ReplayGainMode::Album, 0.0);
+    assert!(album == got);
+}
+
+#[test]
+fn every_format_applies_its_own_kind_of_tag() {
+    for (name, track_db) in [
+        ("sine_44100_rg.mp3", -6.5),
+        ("sine_44100_rg.ogg", -6.5),
+        ("sine_44100_rg.m4a", -6.5),
+        // R128_TRACK_GAIN -1536 is -6 dB re -23 LUFS: -1 dB as ReplayGain.
+        ("sine_48000_rg.opus", -1.0),
+    ] {
+        let plain = played_with(name, ReplayGainMode::Off, 0.0);
+        let got = played_with(name, ReplayGainMode::Track, 0.0);
+        assert_scaled(&got, &plain, track_db, name);
+    }
+}
+
+#[test]
+fn replaygain_set_after_load_still_applies_and_a_new_load_picks_up_the_change() {
+    let (mut h, captured) = capture_harness();
+    h.load("sine_16_44100_rg.flac");
+    rg(&mut h, ReplayGainMode::Track, 0.0);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let plain = decode_file("sine_16_44100_rg.flac");
+    assert_scaled(&captured.lock().unwrap(), &plain, -6.5, "set after load");
+
+    captured.lock().unwrap().clear();
+    rg(&mut h, ReplayGainMode::Album, 0.0);
+    h.load("sine_16_44100_rg.flac");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    assert_scaled(
+        &captured.lock().unwrap(),
+        &plain,
+        -3.0,
+        "changed, then loaded again",
+    );
+}
+
+#[test]
+fn each_track_of_a_gapless_pair_gets_its_own_gain() {
+    // A: -6.5 dB. B: tagged +12 dB, limited to +6.02 by its peak.
+    let (mut h, captured, gaps) = gap_harness();
+    rg(&mut h, ReplayGainMode::Track, 0.0);
+    h.load("sine_16_44100_rg.flac");
+    h.set_next("sine_16_44100_rg_loud.flac");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    assert!(gaps.lock().unwrap().is_empty(), "gap at the join");
+
+    let got = captured.lock().unwrap();
+    assert_eq!(got.len(), 44_100);
+    assert_scaled(
+        &got[..22_050],
+        &decode_file("sine_16_44100_rg.flac"),
+        -6.5,
+        "first",
+    );
+    assert_scaled(
+        &got[22_050..],
+        &decode_file("sine_16_44100_rg_loud.flac"),
+        6.0206,
+        "second",
+    );
+}
+
+#[test]
+fn set_replaygain_needs_a_finite_preamp() {
+    let mut h = Harness::unpaced();
+    let id = h.send(Command::SetReplayGain {
+        mode: ReplayGainMode::Track,
+        preamp_db: f32::NAN,
+    });
+    let e = h.next();
+    assert_eq!(Harness::error_code(&e), ErrorCode::BadRequest);
+    assert!(matches!(e, Event::Error { id: got, .. } if got == Some(id)));
+    // A huge preamp is clamped, not refused.
+    rg(&mut h, ReplayGainMode::Track, 1000.0);
+}
+
+#[test]
+fn boosted_audio_is_clamped_to_full_scale_instead_of_wrapping() {
+    // +12 dB at 500 Hz lifts the 0.5-amplitude 440 Hz tone to about 1.6.
+    let (mut h, captured) = capture_harness();
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::SetEq {
+        gains_db: eq_gains(4, 12.0),
+    });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let got = captured.lock().unwrap();
+    let peak = got.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert_eq!(
+        peak, 1.0,
+        "peak {peak}: the tone should reach full scale and stop there"
     );
 }

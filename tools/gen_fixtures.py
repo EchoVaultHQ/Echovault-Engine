@@ -68,6 +68,46 @@ def write_alac(name, rate, bits):
             container.mux(packet)
 
 
+def tag_replaygain(src, dst, track_gain, track_peak, album_gain=None, album_peak=None):
+    """Copy `src` to `dst` with ReplayGain tags written the way each format's
+    taggers write them (needs `mutagen`). Opus takes R128_*_GAIN instead: an
+    integer in Q7.8 dB relative to -23 LUFS, as RFC 7845 says."""
+    import shutil
+
+    import mutagen
+    from mutagen.id3 import ID3, TXXX
+    from mutagen.mp4 import MP4, MP4FreeForm
+
+    shutil.copyfile(OUT / src, OUT / dst)
+    path = str(OUT / dst)
+    kind = pathlib.Path(dst).suffix
+    fields = {"REPLAYGAIN_TRACK_GAIN": f"{track_gain:+.2f} dB", "REPLAYGAIN_TRACK_PEAK": f"{track_peak:.6f}"}
+    if album_gain is not None:
+        fields["REPLAYGAIN_ALBUM_GAIN"] = f"{album_gain:+.2f} dB"
+        fields["REPLAYGAIN_ALBUM_PEAK"] = f"{album_peak:.6f}"
+    if kind == ".mp3":
+        tags = ID3()
+        for k, v in fields.items():
+            tags.add(TXXX(encoding=3, desc=k, text=[v]))
+        tags.save(path)
+    elif kind == ".m4a":
+        f = MP4(path)
+        for k, v in fields.items():
+            f["----:com.apple.iTunes:" + k] = [MP4FreeForm(v.encode("utf-8"))]
+        f.save()
+    elif kind == ".opus":
+        f = mutagen.File(path)
+        f["R128_TRACK_GAIN"] = [str(round(track_gain * 256))]
+        if album_gain is not None:
+            f["R128_ALBUM_GAIN"] = [str(round(album_gain * 256))]
+        f.save()
+    else:  # FLAC and Ogg Vorbis: Vorbis comments
+        f = mutagen.File(path)
+        for k, v in fields.items():
+            f[k] = [v]
+        f.save()
+
+
 def write_opus(name, freqs):
     import av
 
@@ -174,6 +214,14 @@ def main():
     # start and play 20000": lossless, so the trimmed output must equal the
     # untrimmed one, sliced, bit for bit.
     add_itunsmpb(OUT / "sine_16_44100_alac.m4a", OUT / "sine_16_44100_alac_smpb.m4a", 1000, 2050, 20000)
+    # ReplayGain tags. The 440 Hz fixtures peak at 0.5. "loud" asks for +12 dB
+    # with a stated peak of 0.5, which would clip: the engine must stop at +6.02.
+    tag_replaygain("sine_16_44100.flac", "sine_16_44100_rg.flac", -6.5, 0.5, -3.0, 0.8)
+    tag_replaygain("sine_16_44100.flac", "sine_16_44100_rg_loud.flac", 12.0, 0.5)
+    tag_replaygain("sine_44100.mp3", "sine_44100_rg.mp3", -6.5, 0.5, -3.0, 0.8)
+    tag_replaygain("sine_44100.ogg", "sine_44100_rg.ogg", -6.5, 0.5, -3.0, 0.8)
+    tag_replaygain("sine_44100.m4a", "sine_44100_rg.m4a", -6.5, 0.5, -3.0, 0.8)
+    tag_replaygain("sine_48000.opus", "sine_48000_rg.opus", -6.0, 0.5, -3.0, 0.8)
     write_opus("sine_48000.opus", [440])
     write_opus("stereo_48000.opus", [440, 880])
 
