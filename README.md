@@ -14,8 +14,17 @@ exclusive / bit-perfect output (WASAPI, CoreAudio, ALSA).
 
 ## Try it
 
-Building needs a Rust toolchain, `cmake` and a C compiler (libopus is compiled
-from source). On Linux, also `libasound2-dev`.
+Building needs a Rust toolchain, `cmake`, a C compiler and **libclang** (libopus
+and libwavpack are compiled from source, and the WavPack bindings are generated
+at build time). On Linux, also `libasound2-dev` and `libclang-dev`.
+
+- **Windows:** install LLVM (`winget install LLVM.LLVM`), which provides
+  `libclang.dll`; if the build says it cannot find libclang, set `LIBCLANG_PATH`
+  to LLVM's `bin` folder (usually `C:\Program Files\LLVM\bin`).
+- **macOS:** the Xcode command line tools have it.
+- **CMake 4:** WavPack's own build files ask for an old CMake policy level;
+  `.cargo/config.toml` sets `CMAKE_POLICY_VERSION_MINIMUM` so that CMake 4
+  accepts them. Nothing to do on your side.
 
 ```bash
 cargo build
@@ -37,9 +46,10 @@ report file.
 
 ### 1. Get the right build
 
-You need the Rust toolchain (`rustup`), `cmake` and a C compiler (libopus is
-built from source), and Python 3 (standard library only). On Linux also
-`sudo apt install libasound2-dev`.
+You need the Rust toolchain (`rustup`), `cmake`, a C compiler and libclang
+(libopus and libwavpack are built from source; see "Try it" above for where to
+get libclang), and Python 3 (standard library only). On Linux also
+`sudo apt install libasound2-dev libclang-dev`.
 
 ```bash
 git switch feat/phase2-gapless      # or main, once PR #5 is merged

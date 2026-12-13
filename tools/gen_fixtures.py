@@ -101,6 +101,14 @@ def tag_replaygain(src, dst, track_gain, track_peak, album_gain=None, album_peak
         if album_gain is not None:
             f["R128_ALBUM_GAIN"] = [str(round(album_gain * 256))]
         f.save()
+    elif kind == ".wv":
+        from mutagen.wavpack import WavPack
+
+        f = WavPack(path)
+        f.add_tags()
+        for k, v in fields.items():
+            f[k] = v
+        f.save()
     else:  # FLAC and Ogg Vorbis: Vorbis comments
         f = mutagen.File(path)
         for k, v in fields.items():
@@ -222,6 +230,9 @@ def main():
     tag_replaygain("sine_44100.ogg", "sine_44100_rg.ogg", -6.5, 0.5, -3.0, 0.8)
     tag_replaygain("sine_44100.m4a", "sine_44100_rg.m4a", -6.5, 0.5, -3.0, 0.8)
     tag_replaygain("sine_48000.opus", "sine_48000_rg.opus", -6.0, 0.5, -3.0, 0.8)
+    # WavPack files come from `cargo run -p echovault-core --example gen_wavpack`
+    # (the writer there cannot tag); this adds the APEv2 ReplayGain tags.
+    tag_replaygain("sine_16_44100.wv", "sine_16_44100_rg.wv", -6.5, 0.5, -3.0, 0.8)
     write_opus("sine_48000.opus", [440])
     write_opus("stereo_48000.opus", [440, 880])
 

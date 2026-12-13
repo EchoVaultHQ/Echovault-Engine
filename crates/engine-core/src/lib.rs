@@ -11,6 +11,7 @@ pub mod loudness;
 pub mod mp4_gapless;
 mod player;
 pub mod replaygain;
+pub mod wavpack;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

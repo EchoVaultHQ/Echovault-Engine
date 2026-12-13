@@ -1,0 +1,5 @@
+# WavPack's bundled CMakeLists.txt asks for an old CMake policy level, which
+# CMake 4 refuses. This tells it to configure anyway. It is a floor, not a
+# version pin: it changes nothing on CMake 3.
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = { value = "3.5", force = false }

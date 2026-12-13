@@ -15,6 +15,7 @@ rubato = "1.0.1"
 audioadapter-buffers = "2"
 symphonia-adapter-libopus = "0.3"
 ebur128 = "0.1"
+wavpack = "0.4"
 
 [dev-dependencies]
 md-5 = "0.10"

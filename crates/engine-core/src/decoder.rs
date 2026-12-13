@@ -17,6 +17,7 @@ use symphonia::core::meta::{MetadataOptions, RawValue, StandardTag};
 use symphonia::core::units::{TimeBase, Timestamp};
 
 use crate::replaygain::Tags as ReplayGainTags;
+use crate::wavpack::{self, WavPackSource};
 
 /// libopus carries state from packet to packet, so after a seek it has to decode
 /// some audio before the target to settle. RFC 7845 asks for at least 80 ms;
@@ -81,7 +82,18 @@ impl TrackInfo {
     }
 }
 
+/// One open file. WavPack has its own decoder (symphonia has none); everything
+/// else goes through symphonia.
 pub struct Decoder {
+    inner: Inner,
+}
+
+enum Inner {
+    Symphonia(Box<SymphoniaDecoder>),
+    WavPack(Box<WavPackSource>),
+}
+
+struct SymphoniaDecoder {
     path: PathBuf,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
@@ -183,6 +195,50 @@ fn map_error(err: SymError) -> DecodeError {
 
 impl Decoder {
     pub fn open(path: &Path) -> Result<Decoder, DecodeError> {
+        let inner = if wavpack::recognises(path) {
+            Inner::WavPack(Box::new(WavPackSource::open(path)?))
+        } else {
+            Inner::Symphonia(Box::new(SymphoniaDecoder::open(path)?))
+        };
+        Ok(Decoder { inner })
+    }
+
+    pub fn info(&self) -> &TrackInfo {
+        match &self.inner {
+            Inner::Symphonia(d) => d.info(),
+            Inner::WavPack(d) => d.info(),
+        }
+    }
+
+    /// Index of the next frame [`read`](Self::read) will produce.
+    pub fn position_frames(&self) -> u64 {
+        match &self.inner {
+            Inner::Symphonia(d) => d.position_frames(),
+            Inner::WavPack(d) => d.position_frames(),
+        }
+    }
+
+    /// Seek so the next frame read is exactly `frame` (or the end of the file).
+    pub fn seek_frames(&mut self, frame: u64) -> Result<(), DecodeError> {
+        match &mut self.inner {
+            Inner::Symphonia(d) => d.seek_frames(frame),
+            Inner::WavPack(d) => d.seek_frames(frame),
+        }
+    }
+
+    /// Decode the next packet and append it to `out` as interleaved `f32`.
+    /// Returns the number of frames appended, or `None` at the end of the file.
+    /// A packet that fails to decode is skipped, like most players do.
+    pub fn read(&mut self, out: &mut Vec<f32>) -> Result<Option<usize>, DecodeError> {
+        match &mut self.inner {
+            Inner::Symphonia(d) => d.read(out),
+            Inner::WavPack(d) => d.read(out),
+        }
+    }
+}
+
+impl SymphoniaDecoder {
+    fn open(path: &Path) -> Result<SymphoniaDecoder, DecodeError> {
         let file = File::open(path)
             .map_err(|e| DecodeError::NotFound(format!("{}: {e}", path.display())))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -274,7 +330,7 @@ impl Decoder {
         let track_id = track.id;
         let start_ts = track.start_ts;
 
-        Ok(Decoder {
+        Ok(SymphoniaDecoder {
             path: path.to_path_buf(),
             format,
             decoder,
@@ -294,12 +350,12 @@ impl Decoder {
         })
     }
 
-    pub fn info(&self) -> &TrackInfo {
+    fn info(&self) -> &TrackInfo {
         &self.info
     }
 
     /// Index of the next frame [`read`](Self::read) will produce.
-    pub fn position_frames(&self) -> u64 {
+    fn position_frames(&self) -> u64 {
         let raw = self.frame_pos.max(self.skip_until);
         // The last packet's padding is decoded but never played.
         let raw = self.end_raw.map_or(raw, |end| raw.min(end));
@@ -307,9 +363,9 @@ impl Decoder {
     }
 
     /// Seek so the next frame read is exactly `frame` (or the end of the file).
-    pub fn seek_frames(&mut self, frame: u64) -> Result<(), DecodeError> {
+    fn seek_frames(&mut self, frame: u64) -> Result<(), DecodeError> {
         if self.read_to_end {
-            *self = Decoder::open(&self.path)?;
+            *self = SymphoniaDecoder::open(&self.path)?;
         }
         let rate = u64::from(self.info.sample_rate);
         let target = match self.info.total_frames {
@@ -332,7 +388,7 @@ impl Decoder {
         if self.opus_delay > 0 {
             let preroll = rate * OPUS_PREROLL_MS / 1000;
             if target <= preroll {
-                *self = Decoder::open(&self.path)?;
+                *self = SymphoniaDecoder::open(&self.path)?;
                 self.skip_until = target;
                 return Ok(());
             }
@@ -367,7 +423,7 @@ impl Decoder {
         let landed = self.ts_to_frames(seeked.actual_ts);
         if landed < self.opus_delay {
             // Landed inside the pre-skip, which only a fresh decoder trims.
-            *self = Decoder::open(&self.path)?;
+            *self = SymphoniaDecoder::open(&self.path)?;
             self.skip_until = target;
             return Ok(());
         }
@@ -408,7 +464,7 @@ impl Decoder {
     /// Decode the next packet and append it to `out` as interleaved `f32`.
     /// Returns the number of frames appended, or `None` at the end of the file.
     /// A packet that fails to decode is skipped, like most players do.
-    pub fn read(&mut self, out: &mut Vec<f32>) -> Result<Option<usize>, DecodeError> {
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<Option<usize>, DecodeError> {
         if self.at_end {
             return Ok(None);
         }
