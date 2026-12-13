@@ -1,3 +1,6 @@
 /target
 *.log
 .DS_Store
+
+# Output of tools/manual_check.py
+manual-check-report*.txt

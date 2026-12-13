@@ -493,8 +493,6 @@ fn handshake_and_housekeeping_still_work() {
     assert_eq!(Harness::error_code(&h.next()), ErrorCode::ProtocolMismatch);
     h.send(Command::Ping);
     assert_eq!(h.next(), Event::Pong);
-    h.send(Command::SetNext { path: None });
-    assert_eq!(Harness::error_code(&h.next()), ErrorCode::NotImplemented);
 }
 
 // --- devices that cannot take the file's format -------------------------------
@@ -639,4 +637,450 @@ fn a_track_can_be_replayed_after_conversion() {
         2 * 24_000 * 2,
         "both passes full length"
     );
+}
+
+// --- gapless ------------------------------------------------------------------
+
+/// A sink that pulls at real-time speed, like a device, and notes every moment
+/// the ring ran dry and then recovered once playback was under way: a gap the
+/// listener would hear. (A sink that pulls as fast as it can never sees one,
+/// because it only keeps real frames.)
+struct GapSink {
+    captured: Arc<Mutex<Vec<f32>>>,
+    /// Index (in frames) into `captured` at which audio resumed after a gap.
+    gaps: Arc<Mutex<Vec<usize>>>,
+}
+
+impl AudioSink for GapSink {
+    fn devices(&self) -> Result<Vec<DeviceDesc>, SinkError> {
+        Ok(vec![DeviceDesc {
+            id: "gap".into(),
+            name: "Gap".into(),
+            is_default: true,
+        }])
+    }
+
+    fn open(&mut self, format: StreamFormat, _: Option<&str>) -> Result<OutputStream, SinkError> {
+        let (mut stream, mut callback) = new_stream(format, Duration::from_millis(200));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let captured = self.captured.clone();
+        let gaps = self.gaps.clone();
+        let channels = format.channels as usize;
+        let rate = u64::from(format.sample_rate);
+        thread::spawn(move || {
+            // 1 ms: a gap shorter than one pull is invisible, and half a second at
+            // 44.1 kHz is a whole number of 10 ms pulls.
+            let chunk = (rate / 1000) as usize;
+            let mut buf = vec![0.0f32; chunk * channels];
+            let started = Instant::now();
+            let (mut due_total, mut frames_total) = (0u64, 0usize);
+            let mut dry = false;
+            while !flag.load(Ordering::Relaxed) {
+                let due = (started.elapsed().as_secs_f64() * rate as f64) as u64;
+                if due < due_total + chunk as u64 {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                due_total += chunk as u64;
+                let frames = callback.fill(&mut buf);
+                captured
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&buf[..frames * channels]);
+                // The first 100 ms are the ring filling up, not a gap.
+                let warm = frames_total >= (rate / 10) as usize;
+                if frames == chunk && dry && warm {
+                    gaps.lock().unwrap().push(frames_total);
+                }
+                dry = frames < chunk;
+                frames_total += frames;
+            }
+        });
+        stream.keep_alive(Box::new(StopOnDrop(stop)));
+        Ok(stream)
+    }
+}
+
+type Captured = Arc<Mutex<Vec<f32>>>;
+type Gaps = Arc<Mutex<Vec<usize>>>;
+
+fn gap_harness() -> (Harness, Captured, Gaps) {
+    let captured: Captured = Arc::default();
+    let gaps: Gaps = Arc::default();
+    let (c, g) = (captured.clone(), gaps.clone());
+    let mut h = Harness::with_sink(move || {
+        Box::new(GapSink {
+            captured: c,
+            gaps: g,
+        })
+    });
+    let id = h.send(Command::SetVolume { volume: 1.0 });
+    h.expect_ack(id);
+    (h, captured, gaps)
+}
+
+impl Harness {
+    fn set_next(&mut self, name: &str) {
+        let id = self.send(Command::SetNext {
+            path: Some(fixture(name)),
+        });
+        // While playing, a position event can arrive before the ack.
+        self.until(|e| *e == Event::Ack { id: Some(id) });
+    }
+}
+
+fn track_changes(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TrackChanged { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Largest jump between neighbouring samples in `samples[from..to]`.
+fn max_step(samples: &[f32], from: usize, to: usize) -> f32 {
+    samples[from..to]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+/// 0.5 s of a 440 Hz sine is exactly 220 cycles, so the same file played twice
+/// is one continuous tone. Its steepest slope between samples:
+const SINE_STEP: f32 = 0.5 * 2.0 * std::f32::consts::PI * 440.0 / 44_100.0;
+
+#[test]
+fn lossless_files_join_with_not_one_sample_added_or_lost() {
+    let (mut h, captured, gaps) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.flac");
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+
+    let one = decode_file("sine_16_44100.flac");
+    let got = captured.lock().unwrap();
+    assert!(
+        *got == [one.clone(), one].concat(),
+        "output is not A then B, bit for bit"
+    );
+    assert!(
+        max_step(&got, 0, got.len()) <= SINE_STEP * 1.01,
+        "a discontinuity in the tone"
+    );
+    assert!(
+        gaps.lock().unwrap().is_empty(),
+        "gaps at {:?}",
+        gaps.lock().unwrap()
+    );
+
+    // The hand-off is announced once, and `ended` only after it.
+    assert_eq!(track_changes(&events), vec![fixture("sine_16_44100.flac")]);
+    let changed = events
+        .iter()
+        .position(|e| matches!(e, Event::TrackChanged { .. }))
+        .unwrap();
+    assert!(!events[..changed].contains(&Event::Ended));
+}
+
+#[test]
+fn the_hand_off_is_announced_when_the_device_reaches_it_not_when_it_is_decoded() {
+    let (mut h, _captured, _gaps) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.flac");
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+
+    let before: Vec<u64> = positions(
+        &events[..events
+            .iter()
+            .position(|e| matches!(e, Event::TrackChanged { .. }))
+            .unwrap()],
+    )
+    .iter()
+    .map(|p| p.0)
+    .collect();
+    // Decoding and writing finish within a few ms; the device needs 500 ms.
+    assert!(
+        before.last().copied().unwrap_or(0) >= 350,
+        "track_changed came while the first track was only at {before:?} ms"
+    );
+    // After the hand-off positions count from the start of the second track.
+    let after = positions(
+        &events[events
+            .iter()
+            .position(|e| matches!(e, Event::TrackChanged { .. }))
+            .unwrap()..],
+    );
+    assert!(
+        after.first().unwrap().0 < 150,
+        "first position after the join: {after:?}"
+    );
+}
+
+#[test]
+fn lossy_and_trimmed_files_join_with_exact_lengths() {
+    // Lengths are exact only if the encoder's priming and padding are gone.
+    for name in [
+        "sine_44100.mp3",
+        "sine_44100.ogg",
+        "sine_44100_smpb.m4a",
+        "sine_44100_elst.m4a",
+    ] {
+        let (mut h, captured, gaps) = gap_harness();
+        h.load(name);
+        h.set_next(name);
+        h.send(Command::Play);
+        h.until(|e| *e == Event::Ended);
+
+        let got = captured.lock().unwrap();
+        assert_eq!(got.len(), 44_100, "{name}: frames in A then B");
+        // The two files meet near a zero crossing; codec noise allows a little more than one step.
+        assert!(
+            max_step(&got, 22_050 - 20, 22_050 + 20) <= SINE_STEP + 0.03,
+            "{name}: jump at the join {}",
+            max_step(&got, 22_050 - 20, 22_050 + 20)
+        );
+        assert!(
+            gaps.lock().unwrap().is_empty(),
+            "{name}: gaps at {:?}",
+            gaps.lock().unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_track_queued_while_the_first_is_playing_still_joins() {
+    let (mut h, captured, gaps) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.send(Command::Play);
+    // Wait until the first track has been playing for a while, then queue.
+    h.until(|e| matches!(e, Event::Position { position_ms, .. } if *position_ms >= 150));
+    h.set_next("sine_16_44100.flac");
+    let events = h.until(|e| *e == Event::Ended);
+
+    let one = decode_file("sine_16_44100.flac");
+    assert!(*captured.lock().unwrap() == [one.clone(), one].concat());
+    assert!(
+        gaps.lock().unwrap().is_empty(),
+        "gaps at {:?}",
+        gaps.lock().unwrap()
+    );
+    assert_eq!(track_changes(&events).len(), 1);
+}
+
+#[test]
+fn queueing_after_the_first_track_is_fully_buffered_still_joins() {
+    // By 300 ms the whole 500 ms track is in the ring and `finish()` was called;
+    // a track queued then must still follow with no gap.
+    let (mut h, captured, gaps) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.send(Command::Play);
+    h.until(|e| matches!(e, Event::Position { position_ms, .. } if *position_ms >= 300));
+    h.set_next("sine_16_44100.flac");
+    let events = h.until(|e| *e == Event::Ended);
+
+    let one = decode_file("sine_16_44100.flac");
+    assert!(*captured.lock().unwrap() == [one.clone(), one].concat());
+    assert!(
+        gaps.lock().unwrap().is_empty(),
+        "gaps at {:?}",
+        gaps.lock().unwrap()
+    );
+    assert_eq!(
+        track_changes(&events).len(),
+        1,
+        "no `ended` before the hand-off"
+    );
+}
+
+#[test]
+fn a_different_format_is_converted_to_the_open_stream_with_no_reopen() {
+    // A mono 44.1 kHz FLAC, then a stereo 48 kHz Opus file: the stream stays
+    // mono 44.1 kHz and the second track is downmixed and resampled to it.
+    let (mut h, captured, gaps) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("stereo_48000.opus");
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+
+    let got = captured.lock().unwrap();
+    // 24312 frames at 48 kHz become 22337 at 44.1 kHz.
+    let expected = 22_050 + 22_337;
+    assert!(
+        got.len().abs_diff(expected) <= 2,
+        "{} frames, expected about {expected}",
+        got.len()
+    );
+    assert!(got.iter().all(|s| s.is_finite()));
+    assert!(
+        gaps.lock().unwrap().is_empty(),
+        "gaps at {:?}",
+        gaps.lock().unwrap()
+    );
+    assert_eq!(track_changes(&events), vec![fixture("stereo_48000.opus")]);
+
+    // Position and duration now describe the Opus file (506 ms), not the FLAC.
+    let after = positions(
+        &events[events
+            .iter()
+            .position(|e| matches!(e, Event::TrackChanged { .. }))
+            .unwrap()..],
+    );
+    assert!(after.iter().all(|p| p.1 == 506), "{after:?}");
+}
+
+#[test]
+fn set_next_null_clears_the_queue() {
+    let (mut h, captured, _) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.flac");
+    let id = h.send(Command::SetNext { path: None });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+    assert_eq!(captured.lock().unwrap().len(), 22_050);
+    assert!(track_changes(&events).is_empty());
+}
+
+#[test]
+fn load_discards_the_queue() {
+    let (mut h, captured, _) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.flac");
+    h.load("sine_16_44100.wav");
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+    assert!(*captured.lock().unwrap() == decode_file("sine_16_44100.wav"));
+    assert!(track_changes(&events).is_empty());
+}
+
+#[test]
+fn set_next_reports_the_same_errors_as_load_and_keeps_playing() {
+    let mut h = Harness::unpaced();
+    // Nothing loaded yet.
+    let id = h.send(Command::SetNext {
+        path: Some(fixture("sine_16_44100.flac")),
+    });
+    let e = h.next();
+    assert_eq!(Harness::error_code(&e), ErrorCode::BadRequest);
+    assert!(matches!(e, Event::Error { id: got, .. } if got == Some(id)));
+
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::SetNext {
+        path: Some(fixture("nope.flac")),
+    });
+    let e = h.next();
+    assert_eq!(Harness::error_code(&e), ErrorCode::FileNotFound);
+    assert!(matches!(e, Event::Error { id: got, .. } if got == Some(id)));
+
+    let not_audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    h.send(Command::SetNext {
+        path: Some(not_audio.to_string_lossy().into_owned()),
+    });
+    assert_eq!(Harness::error_code(&h.next()), ErrorCode::UnsupportedFormat);
+
+    // The loaded track is unaffected.
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+    assert!(track_changes(&events).is_empty());
+}
+
+#[test]
+fn a_seek_restarts_the_queued_track_from_its_beginning() {
+    let (mut h, captured, gaps) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.wav");
+    let id = h.send(Command::Seek { position_ms: 250 });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+
+    let (a, b) = (
+        decode_file("sine_16_44100.flac"),
+        decode_file("sine_16_44100.wav"),
+    );
+    let want = [a[11_025..].to_vec(), b].concat();
+    assert!(*captured.lock().unwrap() == want);
+    assert!(gaps.lock().unwrap().is_empty());
+}
+
+#[test]
+fn seeking_again_after_the_queue_has_been_pre_decoded_still_plays_the_whole_queued_track() {
+    let (mut h, captured, _) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.wav");
+    h.send(Command::Play);
+    // By now the queued track has been pre-decoded and part of it written.
+    h.until(|e| matches!(e, Event::Position { position_ms, .. } if *position_ms >= 300));
+    let id = h.send(Command::Seek { position_ms: 100 });
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+    h.until(|e| *e == Event::Ended);
+
+    let (a, b) = (
+        decode_file("sine_16_44100.flac"),
+        decode_file("sine_16_44100.wav"),
+    );
+    let got = captured.lock().unwrap();
+    // Everything played before the seek, then the tail of A from 100 ms, then all of B.
+    let tail = [a[4_410..].to_vec(), b].concat();
+    assert!(
+        got.ends_with(&tail),
+        "the end of the output is not A[100 ms..] then B"
+    );
+}
+
+#[test]
+fn switching_device_keeps_the_queued_track() {
+    let (mut h, captured, _) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.wav");
+    let id = h.send(Command::SetDevice { device: None });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    let events = h.until(|e| *e == Event::Ended);
+    let (a, b) = (
+        decode_file("sine_16_44100.flac"),
+        decode_file("sine_16_44100.wav"),
+    );
+    assert!(*captured.lock().unwrap() == [a, b].concat());
+    assert_eq!(track_changes(&events).len(), 1);
+}
+
+#[test]
+fn stop_keeps_the_queue_and_play_then_plays_both() {
+    let (mut h, captured, _) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.wav");
+    let id = h.send(Command::Stop);
+    h.expect_ack(id);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let (a, b) = (
+        decode_file("sine_16_44100.flac"),
+        decode_file("sine_16_44100.wav"),
+    );
+    assert!(*captured.lock().unwrap() == [a, b].concat());
+}
+
+#[test]
+fn a_chain_of_three_tracks_can_be_queued_one_at_a_time() {
+    // What the app does: when `track_changed` arrives, queue the one after.
+    let (mut h, captured, gaps) = gap_harness();
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.wav");
+    h.send(Command::Play);
+    h.until(|e| matches!(e, Event::TrackChanged { .. }));
+    h.set_next("sine_16_44100.flac");
+    let events = h.until(|e| *e == Event::Ended);
+
+    assert_eq!(captured.lock().unwrap().len(), 3 * 22_050);
+    assert!(
+        gaps.lock().unwrap().is_empty(),
+        "gaps at {:?}",
+        gaps.lock().unwrap()
+    );
+    assert_eq!(track_changes(&events).len(), 1, "the second hand-off");
 }

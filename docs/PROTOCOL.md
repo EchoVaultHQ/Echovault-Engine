@@ -44,7 +44,7 @@ backend.
 | `play` / `pause` / `stop` | | `ack` | implemented |
 | `seek` | `position_ms` | `ack`, then one `position` | implemented |
 | `set_volume` | `volume` (0.0 to 1.0, linear; engine applies the taper) | `ack` | implemented |
-| `set_next` | `path` or `null` | `ack` | phase 2 |
+| `set_next` | `path` or `null` | `ack` / `error` (same codes as `load`; `bad_request` if nothing is loaded) | implemented |
 
 Unimplemented commands reply `error` with code `not_implemented`.
 
@@ -56,6 +56,11 @@ Playback semantics:
 - `seek` past the end is clamped; if playing, the track ends.
 - `set_device` while a track is loaded reopens the output and carries on from the same position. If the chosen device later disappears, the engine falls back to the system default (logged on stderr).
 - Volume is applied by the engine as `volume^3`.
+- Gapless: `set_next` queues one track behind the loaded one. The engine opens it at once, so errors come back on the `set_next` itself, and decodes about two seconds ahead. When the loaded track has been played out, the same output stream carries on with the queued one (no flush, no reopen): `track_changed` is sent when the device reaches the join, not when it is decoded, `position` then counts from the start of the new track with its `duration_ms`, and `ended` is sent only after the last track. The app should queue the next one when it sees `track_changed`. Rules:
+  - The queued file may have any format: it is converted (channels, sample rate) to the format the output is already running, so a change between tracks needs no reopen. In shared mode that means a 44.1 kHz track after a 96 kHz one is resampled to 96 kHz.
+  - A `set_next` that arrives while the loaded track is still audible still joins with no gap, even when the whole track is already buffered. One that arrives after it has been played out is too late: `ended` has already been sent and the app must `load`.
+  - `load` clears the queue. `seek`, `stop`, `pause` and `set_device` keep it (a seek or device change restarts its pre-decoding). `set_next` with `null` clears it. A failed `set_next` leaves the existing queue as it was.
+  - If the queued track fails to decode while pre-decoding, it is dropped and the loaded track ends with `ended`.
 - Output formats: the engine opens the device with the file's rate and channel count when it can. Otherwise it opens the closest format on offer (keeping the rate if possible, then stereo) and converts: mono is duplicated to both sides, surround is downmixed to stereo (LFE dropped, no clipping), and a different sample rate is resampled. `position_ms` and `duration_ms` always describe the file, not the device. `load` fails with `device_failed` only when the device offers no usable format.
 
 ## Events
@@ -67,7 +72,7 @@ Playback semantics:
 | `ack` | `id` | command accepted |
 | `error` | `id`, `code`, `message` | command failed, or a malformed line (`id` null) |
 | `position` | `position_ms`, `duration_ms` (0 if unknown) | about every 100 ms while playing, and once after each `seek` |
-| `track_changed` | `path` | a track was loaded (gapless hand-off will also send it, in phase 2) |
+| `track_changed` | `path` | a track was loaded, or the queued track (`set_next`) has started playing |
 | `ended` | | the loaded track played to its end |
 | `devices` | `devices: [{id, name, is_default}]` | reply to `list_devices` |
 
