@@ -13,8 +13,10 @@ use symphonia::core::errors::{Error as SymError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, RawValue, StandardTag};
 use symphonia::core::units::{TimeBase, Timestamp};
+
+use crate::replaygain::Tags as ReplayGainTags;
 
 /// libopus carries state from packet to packet, so after a seek it has to decode
 /// some audio before the target to settle. RFC 7845 asks for at least 80 ms;
@@ -60,7 +62,7 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 /// What the file says about itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TrackInfo {
     pub sample_rate: u32,
     pub channels: u16,
@@ -68,6 +70,8 @@ pub struct TrackInfo {
     pub bit_depth: Option<u32>,
     /// Playable frames, when the container states a length.
     pub total_frames: Option<u64>,
+    /// ReplayGain / R128 loudness tags, if the file has any.
+    pub replay_gain: ReplayGainTags,
 }
 
 impl TrackInfo {
@@ -129,6 +133,47 @@ fn alac_bit_depth(params: &symphonia::core::codecs::audio::AudioCodecParameters)
         .filter(|b| matches!(b, 16 | 20 | 24 | 32))
 }
 
+/// Every ReplayGain tag in the file, from whichever tagging format holds it
+/// and whichever metadata revision (a file can carry several).
+fn read_replay_gain(format: &mut dyn FormatReader) -> ReplayGainTags {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut metadata = format.metadata();
+    loop {
+        if let Some(revision) = metadata.current() {
+            let per_track = revision
+                .per_track
+                .iter()
+                .flat_map(|t| t.metadata.tags.iter());
+            for tag in revision.media.tags.iter().chain(per_track) {
+                let value = match &tag.raw.value {
+                    RawValue::String(s) => s.to_string(),
+                    RawValue::StringList(l) => l.first().cloned().unwrap_or_default(),
+                    RawValue::SignedInt(i) => i.to_string(),
+                    RawValue::UnsignedInt(u) => u.to_string(),
+                    RawValue::Float(f) => f.to_string(),
+                    RawValue::Binary(b) => String::from_utf8_lossy(b).into_owned(),
+                    _ => continue,
+                };
+                // ID3 reports every user frame as "TXXX" and keeps the name
+                // inside; symphonia's standard tag has already read it.
+                let key = match &tag.std {
+                    Some(StandardTag::ReplayGainTrackGain(_)) => "replaygain_track_gain".into(),
+                    Some(StandardTag::ReplayGainTrackPeak(_)) => "replaygain_track_peak".into(),
+                    Some(StandardTag::ReplayGainAlbumGain(_)) => "replaygain_album_gain".into(),
+                    Some(StandardTag::ReplayGainAlbumPeak(_)) => "replaygain_album_peak".into(),
+                    _ => tag.raw.key.clone(),
+                };
+                pairs.push((key, value));
+            }
+        }
+        // Older revisions first, so a newer value for the same tag wins.
+        if metadata.pop().is_none() {
+            break;
+        }
+    }
+    ReplayGainTags::from_raw(pairs.iter().map(|(k, v)| (k.as_str(), v.clone())))
+}
+
 fn map_error(err: SymError) -> DecodeError {
     match err {
         SymError::Unsupported(m) => DecodeError::Unsupported(m.to_string()),
@@ -147,7 +192,7 @@ impl Decoder {
             hint.with_extension(ext);
         }
 
-        let format = symphonia::default::get_probe()
+        let mut format = symphonia::default::get_probe()
             .probe(
                 &hint,
                 mss,
@@ -160,6 +205,8 @@ impl Decoder {
                 }
                 other => map_error(other),
             })?;
+
+        let replay_gain = read_replay_gain(format.as_mut());
 
         let track = format
             .default_track(TrackType::Audio)
@@ -222,6 +269,7 @@ impl Decoder {
             channels,
             bit_depth: params.bits_per_sample.or_else(|| alac_bit_depth(params)),
             total_frames,
+            replay_gain,
         };
         let track_id = track.id;
         let start_ts = track.start_ts;

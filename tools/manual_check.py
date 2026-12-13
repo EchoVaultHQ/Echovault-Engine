@@ -403,6 +403,35 @@ def part_a(exe, report):
 
         check(report, "A20", "set_eq: needs ten gains, plays with the EQ on", eq_protocol)
 
+        def replaygain_protocol():
+            eng.drain()
+            r = eng.request("set_replaygain", mode="track", preamp_db=float("nan"))
+            expect(r is None or r.get("code") == "bad_request", f"NaN preamp: {r}")
+            for mode in ("off", "track", "album"):
+                r = eng.request("set_replaygain", mode=mode, preamp_db=0)
+                expect(r and r["event"] == "ack", f"{mode}: {r}")
+            start = len(eng.log)
+            eng.request("set_replaygain", mode="track", preamp_db=0)
+            seen = {}
+            for name, want in (("sine_16_44100_rg.flac", "-6.50"), ("sine_44100_rg.mp3", "-6.50"),
+                               ("sine_44100_rg.ogg", "-6.50"), ("sine_44100_rg.m4a", "-6.50"),
+                               ("sine_48000_rg.opus", "-1.00"), ("sine_16_44100.flac", None)):
+                eng.request("load", path=fixture(name))
+                eng.request("play")
+                ev = eng.wait(lambda e: e["event"] in ("ended", "error"), 6)
+                expect(ev and ev["event"] == "ended", f"{name}: {ev}")
+                time.sleep(0.15)
+                line = [l for l in eng.log[start:] if "replaygain" in l and name in l]
+                if want is None:
+                    expect(not line, f"{name} has no tags but got: {line}")
+                else:
+                    expect(line and f"{want} dB" in line[-1], f"{name}: wanted {want} dB, log says {line}")
+                seen[name] = want
+            eng.request("set_replaygain", mode="off", preamp_db=0)
+            return "OK: tags read from FLAC, MP3, Ogg, M4A and Opus; untagged file left alone"
+
+        check(report, "A21", "set_replaygain: reads the tags of every format and applies them", replaygain_protocol)
+
         def shutdown():
             r = eng.request("shutdown")
             expect(r and r["event"] == "ack", f"shutdown: {r}")
@@ -523,6 +552,22 @@ def part_b(exe, report, listen):
             expect(heard == "yes", "the EQ made no audible difference")
 
         check(report, "B12", "the equaliser is audible (flat, then +12 dB at 500 Hz)", eq_audible)
+
+        def replaygain_audible():
+            if not listen:
+                return "SKIP: needs listening"
+            eng.request("set_volume", volume=0.5)
+            eng.request("set_replaygain", mode="off", preamp_db=0)
+            play_through(eng, "sine_16_44100_rg.flac")
+            eng.request("set_replaygain", mode="track", preamp_db=0)
+            play_through(eng, "sine_16_44100_rg.flac")
+            eng.request("set_replaygain", mode="off", preamp_db=0)
+            heard = ask("The same tone twice; the second was clearly quieter (it is tagged -6.5 dB). Right?")
+            if heard == "skip":
+                return "SKIP: skipped"
+            expect(heard == "yes", "ReplayGain made no audible difference")
+
+        check(report, "B13", "ReplayGain is audible (tagged -6.5 dB: off, then track)", replaygain_audible)
 
         def gapless_listen(name, what):
             def run():

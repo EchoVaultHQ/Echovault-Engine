@@ -468,3 +468,64 @@ fn alac_gapless_data_trims_a_lossless_stream_exactly() {
         assert!(got == trimmed[target as usize..], "seek to {target}");
     }
 }
+
+#[test]
+fn replaygain_tags_are_read_from_every_format() {
+    // Written by mutagen the way each format's taggers write them: Vorbis
+    // comments (FLAC, Ogg), ID3v2 TXXX (MP3), iTunes free-form atoms (M4A),
+    // and R128_* for Opus (-6 dB re -23 LUFS is -1 dB in ReplayGain terms).
+    for (name, track, album) in [
+        ("sine_16_44100_rg.flac", -6.5, Some(-3.0)),
+        ("sine_44100_rg.mp3", -6.5, Some(-3.0)),
+        ("sine_44100_rg.ogg", -6.5, Some(-3.0)),
+        ("sine_44100_rg.m4a", -6.5, Some(-3.0)),
+        ("sine_48000_rg.opus", -1.0, Some(2.0)),
+    ] {
+        let tags = Decoder::open(&fixture(name)).unwrap().info().replay_gain;
+        assert_eq!(tags.track_gain_db, Some(track), "{name} track gain");
+        assert_eq!(tags.album_gain_db, album, "{name} album gain");
+        if !name.ends_with(".opus") {
+            assert_eq!(tags.track_peak, Some(0.5), "{name} track peak");
+            assert_eq!(tags.album_peak, Some(0.8), "{name} album peak");
+        }
+    }
+    // Only a track gain and a peak: no album values.
+    let loud = Decoder::open(&fixture("sine_16_44100_rg_loud.flac")).unwrap();
+    let tags = loud.info().replay_gain;
+    assert_eq!(
+        (tags.track_gain_db, tags.track_peak),
+        (Some(12.0), Some(0.5))
+    );
+    assert_eq!((tags.album_gain_db, tags.album_peak), (None, None));
+}
+
+#[test]
+fn untagged_files_have_no_replaygain() {
+    for name in [
+        "sine_16_44100.flac",
+        "sine_44100.mp3",
+        "sine_44100.ogg",
+        "sine_44100.m4a",
+        "sine_48000.opus",
+    ] {
+        let tags = Decoder::open(&fixture(name)).unwrap().info().replay_gain;
+        assert!(tags.is_empty(), "{name}: {tags:?}");
+    }
+}
+
+#[test]
+fn tagging_a_file_does_not_change_its_audio() {
+    for (plain, tagged) in [
+        ("sine_16_44100.flac", "sine_16_44100_rg.flac"),
+        ("sine_44100.mp3", "sine_44100_rg.mp3"),
+    ] {
+        let (a, da) = decode_all(plain);
+        let (b, db) = decode_all(tagged);
+        assert!(a == b, "{tagged}: audio differs from {plain}");
+        assert_eq!(
+            da.info().total_frames,
+            db.info().total_frames,
+            "{tagged} length"
+        );
+    }
+}

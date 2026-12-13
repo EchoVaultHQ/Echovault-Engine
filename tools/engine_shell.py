@@ -5,7 +5,10 @@
     python tools/engine_shell.py --null       # no sound
 
 Commands:  load PATH | play | pause | stop | seek SECONDS | vol 0..1
-           eq PRESET | eq BAND DB | eq flat | devices | device N | device default | quit
+           eq PRESET | eq BAND DB | eq flat | rg off|track|album [PREAMP_DB]
+           devices | device N | device default | quit
+           (rg follows the ReplayGain tags in the file; the engine logs the gain it
+            applies, e.g. "replaygain -6.50 dB on ...", and plays untagged files as is)
            (eq PRESET uses the app's presets: bass, treble, vocal, rock, pop, jazz,
             classical, electronic, acoustic; eq BAND DB sets one band, 0 to 9 from
             31 Hz to 16 kHz, e.g. "eq 4 12" lifts 500 Hz by 12 dB)
@@ -122,6 +125,13 @@ def main():
                 continue
             print("  eq now:", eq_gains)
             send("set_eq", gains_db=eq_gains)
+        elif cmd == "rg":
+            parts = rest.split()
+            if parts and parts[0] in ("off", "track", "album"):
+                send("set_replaygain", mode=parts[0], preamp_db=float(parts[1]) if len(parts) > 1 else 0.0)
+                print("  (takes effect for audio not yet buffered; reload the song to hear it from the start)")
+            else:
+                print("  rg off | rg track [preamp_db] | rg album [preamp_db]")
         elif cmd == "devices":
             send("list_devices")
         elif cmd == "device":

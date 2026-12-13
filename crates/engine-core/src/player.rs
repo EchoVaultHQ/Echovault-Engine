@@ -21,6 +21,7 @@ use echovault_protocol::{DeviceInfo, ErrorCode, Event};
 use crate::convert::Converter;
 use crate::decoder::{DecodeError, Decoder, TrackInfo};
 use crate::dsp::{self, Equalizer};
+use crate::replaygain::{self, Mode as ReplayGainMode};
 
 pub type SinkFactory = Box<dyn FnOnce() -> Box<dyn AudioSink> + Send>;
 
@@ -54,6 +55,11 @@ pub enum Msg {
     SetEq {
         id: Option<u64>,
         gains: [f32; dsp::EQ_BAND_COUNT],
+    },
+    SetReplayGain {
+        id: Option<u64>,
+        mode: ReplayGainMode,
+        preamp_db: f32,
     },
     ListDevices {
         id: Option<u64>,
@@ -97,6 +103,9 @@ struct Loaded {
     /// decoded, so a queued track decoded seconds early is still filtered
     /// with the gains of the moment it plays.
     dsp_off: usize,
+    /// The ReplayGain this track's audio was last scaled by, so a change
+    /// glides in (`None` at the start and after a seek: nothing to glide from).
+    gain_applied: Option<f32>,
     /// The decoder has no more packets.
     eof: bool,
     /// File frame that plays when the device has played `start_at` frames (the last seek).
@@ -122,6 +131,7 @@ impl Loaded {
             pending: Vec::new(),
             pending_off: 0,
             dsp_off: 0,
+            gain_applied: None,
             eof: false,
             base_frame: 0,
             start_at: 0,
@@ -137,6 +147,7 @@ impl Loaded {
         self.pending.clear();
         self.pending_off = 0;
         self.dsp_off = 0;
+        self.gain_applied = None;
         self.eof = false;
         self.base_frame = 0;
         self.start_at = 0;
@@ -174,13 +185,38 @@ fn feed(
     track: &mut Loaded,
     stream: &mut OutputStream,
     eq: &mut Equalizer,
+    replaygain: (ReplayGainMode, f32),
     written_total: &mut u64,
 ) -> Result<Feed, DecodeError> {
     // Frames are counted in the device's format, which is what the ring holds.
     let channels = usize::from(stream.format().channels);
     loop {
         if track.dsp_off < track.pending.len() {
-            eq.process(&mut track.pending[track.dsp_off..]);
+            // ReplayGain first, then the equaliser (the order the app's graph
+            // has), both at the moment the audio goes to the ring.
+            let gain = track
+                .info
+                .replay_gain
+                .linear_gain(replaygain.0, replaygain.1);
+            if track.gain_applied.is_none() && gain != 1.0 {
+                eprintln!(
+                    "engine :: replaygain {:+.2} dB on {}",
+                    20.0 * gain.log10(),
+                    track.path
+                );
+            }
+            let chunk = &mut track.pending[track.dsp_off..];
+            replaygain::apply_gain(chunk, channels, track.gain_applied, gain);
+            track.gain_applied = Some(gain);
+            eq.process(chunk);
+            // A boost (gain above 1, or the EQ lifting a band) can push peaks
+            // past full scale. Clipping is better than wrapping or a device
+            // doing something undefined; flat audio is never touched.
+            if gain > 1.0 || !eq.is_flat() {
+                for s in chunk.iter_mut() {
+                    *s = s.clamp(-1.0, 1.0);
+                }
+            }
             track.dsp_off = track.pending.len();
         }
         if track.pending_off < track.pending.len() {
@@ -217,6 +253,8 @@ struct Player {
     written_total: u64,
     /// The graphic equaliser, for the stream's format. Its gains outlive streams.
     eq: Equalizer,
+    /// ReplayGain mode and preamp (dB), from `set_replaygain`.
+    replaygain: (ReplayGainMode, f32),
     state: State,
     volume: f32,
     events: Sender<Event>,
@@ -239,6 +277,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
         next: None,
         written_total: 0,
         eq: Equalizer::new(44_100, 2),
+        replaygain: (ReplayGainMode::Off, 0.0),
         state: State::Stopped,
         volume: 0.5,
         events,
@@ -315,6 +354,17 @@ impl Player {
             }
             Msg::SetEq { id, gains } => {
                 self.eq.set_gains_db(&gains);
+                self.ack(id);
+            }
+            Msg::SetReplayGain {
+                id,
+                mode,
+                preamp_db,
+            } => {
+                self.replaygain = (
+                    mode,
+                    preamp_db.clamp(-replaygain::MAX_PREAMP_DB, replaygain::MAX_PREAMP_DB),
+                );
                 self.ack(id);
             }
             Msg::ListDevices { id } => match self.sink.devices() {
@@ -478,6 +528,7 @@ impl Player {
         track.pending.clear();
         track.pending_off = 0;
         track.dsp_off = 0;
+        track.gain_applied = None;
         track.eof = false;
         track.base_frame = track.decoder.position_frames();
         track.start_at = 0;
@@ -643,6 +694,7 @@ impl Player {
             stream,
             written_total,
             eq,
+            replaygain,
             ..
         } = self;
         let (Some(current), Some(stream)) = (track.as_mut(), stream.as_mut()) else {
@@ -655,7 +707,7 @@ impl Player {
             return Ok(());
         }
         if current.end_at.is_none() {
-            if let Feed::RingFull = feed(current, stream, eq, written_total)? {
+            if let Feed::RingFull = feed(current, stream, eq, *replaygain, written_total)? {
                 return Ok(());
             }
         }
@@ -663,7 +715,7 @@ impl Player {
         match next.as_mut() {
             Some(queued) if queued.end_at.is_none() => {
                 queued.start_at = join;
-                if let Feed::RingFull = feed(queued, stream, eq, written_total)? {
+                if let Feed::RingFull = feed(queued, stream, eq, *replaygain, written_total)? {
                     return Ok(());
                 }
                 stream.finish();

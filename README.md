@@ -60,7 +60,7 @@ short tones (half a second each) at half the engine's volume. It runs in parts:
 
 | Part | Needs | What it does |
 | --- | --- | --- |
-| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, the equaliser command, shutdown. 36 checks, about 12 seconds |
+| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, the equaliser command, ReplayGain from every format, shutdown. 37 checks, about 12 seconds |
 | **B** | speakers or headphones | Plays every fixture on the real default device, then gapless joins and device switching. It asks you what you heard |
 | **C** | your own music | `--file PATH`, repeatable: plays each file, jumps to the middle, asks if it sounded right |
 | **C2** | your own music | `--transitions` with two or more `--file`: plays the last 5 seconds of each song joined to the next one, and asks if the change was seamless |
@@ -105,6 +105,15 @@ so a real song is the better test: `eq bass`, `eq vocal`, `eq flat`, or one band
 at a time with `eq 4 12`. Changes follow the music with up to half a second of
 delay (the audio already in the output buffer was filtered before the change).
 `eq flat` must sound exactly like it did before you touched anything.
+
+**ReplayGain.** A21 reads the loudness tags of one fixture per format (FLAC, MP3,
+Ogg, M4A, Opus) and checks the gain the engine logs for each; B13 plays a tagged
+tone with ReplayGain off and then on and asks if the second was quieter. For your
+own music, `rg track` in the shell shows the gain the engine finds in each song
+(look for `replaygain -x.xx dB on ...` in the log lines). A song without tags plays
+unchanged, which is also correct. If you have a library tagged by `loudgain`,
+foobar2000 or similar, that is the most useful test: send me the gain it logged
+for a few songs and the values the tagger wrote.
 
 ### 4. Things only a long track can show
 
