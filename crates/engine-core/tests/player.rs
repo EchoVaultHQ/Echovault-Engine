@@ -136,6 +136,7 @@ impl Harness {
     fn load(&mut self, name: &str) {
         let id = self.send(Command::Load {
             path: fixture(name),
+            replay_gain: None,
         });
         self.expect_ack(id);
         assert_eq!(
@@ -166,6 +167,7 @@ fn load_errors_carry_the_request_id_and_a_code() {
 
     let id = h.send(Command::Load {
         path: fixture("missing.flac"),
+        replay_gain: None,
     });
     let e = h.next();
     assert_eq!(Harness::error_code(&e), ErrorCode::FileNotFound);
@@ -176,6 +178,7 @@ fn load_errors_carry_the_request_id_and_a_code() {
             .join("Cargo.toml")
             .to_string_lossy()
             .into_owned(),
+        replay_gain: None,
     });
     assert_eq!(Harness::error_code(&h.next()), ErrorCode::UnsupportedFormat);
 }
@@ -745,6 +748,7 @@ impl Harness {
     fn set_next(&mut self, name: &str) {
         let id = self.send(Command::SetNext {
             path: Some(fixture(name)),
+            replay_gain: None,
         });
         // While playing, a position event can arrive before the ack.
         self.until(|e| *e == Event::Ack { id: Some(id) });
@@ -958,7 +962,10 @@ fn set_next_null_clears_the_queue() {
     let (mut h, captured, _) = gap_harness();
     h.load("sine_16_44100.flac");
     h.set_next("sine_16_44100.flac");
-    let id = h.send(Command::SetNext { path: None });
+    let id = h.send(Command::SetNext {
+        path: None,
+        replay_gain: None,
+    });
     h.expect_ack(id);
     h.send(Command::Play);
     let events = h.until(|e| *e == Event::Ended);
@@ -984,6 +991,7 @@ fn set_next_reports_the_same_errors_as_load_and_keeps_playing() {
     // Nothing loaded yet.
     let id = h.send(Command::SetNext {
         path: Some(fixture("sine_16_44100.flac")),
+        replay_gain: None,
     });
     let e = h.next();
     assert_eq!(Harness::error_code(&e), ErrorCode::BadRequest);
@@ -992,6 +1000,7 @@ fn set_next_reports_the_same_errors_as_load_and_keeps_playing() {
     h.load("sine_16_44100.flac");
     let id = h.send(Command::SetNext {
         path: Some(fixture("nope.flac")),
+        replay_gain: None,
     });
     let e = h.next();
     assert_eq!(Harness::error_code(&e), ErrorCode::FileNotFound);
@@ -1000,6 +1009,7 @@ fn set_next_reports_the_same_errors_as_load_and_keeps_playing() {
     let not_audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     h.send(Command::SetNext {
         path: Some(not_audio.to_string_lossy().into_owned()),
+        replay_gain: None,
     });
     assert_eq!(Harness::error_code(&h.next()), ErrorCode::UnsupportedFormat);
 
@@ -1443,5 +1453,124 @@ fn boosted_audio_is_clamped_to_full_scale_instead_of_wrapping() {
     assert_eq!(
         peak, 1.0,
         "peak {peak}: the tone should reach full scale and stop there"
+    );
+}
+
+// ---- gain values supplied by the app -----------------------------------
+
+use echovault_protocol::ReplayGainValues;
+
+fn play_loaded_with(
+    name: &str,
+    values: Option<ReplayGainValues>,
+    mode: ReplayGainMode,
+) -> Vec<f32> {
+    let (mut h, captured) = capture_harness();
+    rg(&mut h, mode, 0.0);
+    let id = h.send(Command::Load {
+        path: fixture(name),
+        replay_gain: values,
+    });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let got = captured.lock().unwrap().clone();
+    got
+}
+
+#[test]
+fn gain_values_from_the_app_level_an_untagged_file() {
+    // What a loudness scan stored in the app's database, handed back on load.
+    let plain = decode_file("sine_16_44100.flac");
+    let got = play_loaded_with(
+        "sine_16_44100.flac",
+        Some(ReplayGainValues {
+            track_gain_db: Some(-6.0),
+            ..Default::default()
+        }),
+        ReplayGainMode::Track,
+    );
+    assert_scaled(&got, &plain, -6.0, "supplied track gain");
+    let got = play_loaded_with(
+        "sine_16_44100.flac",
+        Some(ReplayGainValues {
+            album_gain_db: Some(-9.0),
+            ..Default::default()
+        }),
+        ReplayGainMode::Album,
+    );
+    assert_scaled(&got, &plain, -9.0, "supplied album gain");
+}
+
+#[test]
+fn supplied_values_replace_only_the_tags_they_name() {
+    // The file says track -6.5, album -3. The app knows a better track gain.
+    let plain = decode_file("sine_16_44100_rg.flac");
+    let values = Some(ReplayGainValues {
+        track_gain_db: Some(-2.0),
+        ..Default::default()
+    });
+    let track = play_loaded_with("sine_16_44100_rg.flac", values, ReplayGainMode::Track);
+    assert_scaled(&track, &plain, -2.0, "track from the app");
+    let album = play_loaded_with("sine_16_44100_rg.flac", values, ReplayGainMode::Album);
+    assert_scaled(&album, &plain, -3.0, "album from the file's tag");
+}
+
+#[test]
+fn supplied_values_that_make_no_sense_are_ignored() {
+    let plain = decode_file("sine_16_44100_rg.flac");
+    for bad in [f32::NAN, f32::INFINITY, 99.0, -99.0] {
+        let values = Some(ReplayGainValues {
+            track_gain_db: Some(bad),
+            track_peak: Some(bad),
+            ..Default::default()
+        });
+        let got = play_loaded_with("sine_16_44100_rg.flac", values, ReplayGainMode::Track);
+        assert_scaled(&got, &plain, -6.5, &format!("{bad} falls back to the tag"));
+    }
+}
+
+#[test]
+fn a_supplied_peak_limits_a_supplied_boost() {
+    // +12 dB, with the peak the scan found (0.5): stops at 2x, like a tag would.
+    let plain = decode_file("sine_16_44100.flac");
+    let got = play_loaded_with(
+        "sine_16_44100.flac",
+        Some(ReplayGainValues {
+            track_gain_db: Some(12.0),
+            track_peak: Some(0.5),
+            ..Default::default()
+        }),
+        ReplayGainMode::Track,
+    );
+    assert_scaled(&got, &plain, 6.0206, "limited by the supplied peak");
+}
+
+#[test]
+fn set_next_takes_supplied_values_too() {
+    let (mut h, captured, _) = gap_harness();
+    rg(&mut h, ReplayGainMode::Track, 0.0);
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::SetNext {
+        path: Some(fixture("sine_16_44100.flac")),
+        replay_gain: Some(ReplayGainValues {
+            track_gain_db: Some(-12.0),
+            ..Default::default()
+        }),
+    });
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let plain = decode_file("sine_16_44100.flac");
+    let got = captured.lock().unwrap();
+    assert!(
+        got[..22_050] == plain[..],
+        "the first track has no tags and no values: unchanged"
+    );
+    assert_scaled(
+        &got[22_050..],
+        &plain,
+        -12.0,
+        "the queued track's supplied gain",
     );
 }

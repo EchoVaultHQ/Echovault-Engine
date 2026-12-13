@@ -60,7 +60,7 @@ short tones (half a second each) at half the engine's volume. It runs in parts:
 
 | Part | Needs | What it does |
 | --- | --- | --- |
-| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, the equaliser command, ReplayGain from every format, shutdown. 37 checks, about 12 seconds |
+| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, the equaliser command, ReplayGain from every format, loudness scanning, shutdown. 38 checks, about 12 seconds |
 | **B** | speakers or headphones | Plays every fixture on the real default device, then gapless joins and device switching. It asks you what you heard |
 | **C** | your own music | `--file PATH`, repeatable: plays each file, jumps to the middle, asks if it sounded right |
 | **C2** | your own music | `--transitions` with two or more `--file`: plays the last 5 seconds of each song joined to the next one, and asks if the change was seamless |
@@ -114,6 +114,21 @@ own music, `rg track` in the shell shows the gain the engine finds in each song
 unchanged, which is also correct. If you have a library tagged by `loudgain`,
 foobar2000 or similar, that is the most useful test: send me the gain it logged
 for a few songs and the values the tagger wrote.
+
+**Loudness scan.** A22 scans three fixtures (one good, one missing, one MP3) and checks
+the answer. The better test is your own music, in the shell, which prints one line
+per song and then the album:
+
+```
+scan "C:\path\to\song one.flac" "C:\path\to\song two.flac"
+```
+
+Look at the `ReplayGain` value: it is how much the engine would turn the song up
+or down to reach -18 LUFS. Loud modern masters read around -6 to -9 LUFS (a gain of
+-9 to -12 dB), older and classical recordings much lower. A true peak above 1.000
+is normal on loud masters. If you have a tool you trust (foobar2000's ReplayGain
+scan, `loudgain`, `ffmpeg -af ebur128`), send me its number for the same song:
+they should agree to within 0.1 LU.
 
 ### 4. Things only a long track can show
 

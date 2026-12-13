@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use echovault_output::{AudioSink, OutputStream, SinkError, StreamFormat};
-use echovault_protocol::{DeviceInfo, ErrorCode, Event};
+use echovault_protocol::{DeviceInfo, ErrorCode, Event, ReplayGainValues};
 
 use crate::convert::Converter;
 use crate::decoder::{DecodeError, Decoder, TrackInfo};
@@ -30,6 +30,7 @@ pub enum Msg {
     Load {
         id: Option<u64>,
         path: String,
+        replay_gain: Option<ReplayGainValues>,
     },
     Play {
         id: Option<u64>,
@@ -47,6 +48,7 @@ pub enum Msg {
     SetNext {
         id: Option<u64>,
         path: Option<String>,
+        replay_gain: Option<ReplayGainValues>,
     },
     SetVolume {
         id: Option<u64>,
@@ -120,8 +122,17 @@ struct Loaded {
 }
 
 impl Loaded {
-    fn new(path: String, decoder: Decoder, converter: Converter) -> Loaded {
-        let info = decoder.info().clone();
+    fn new(
+        path: String,
+        decoder: Decoder,
+        converter: Converter,
+        replay_gain: Option<ReplayGainValues>,
+    ) -> Loaded {
+        let mut info = decoder.info().clone();
+        // Values from the app (a loudness scan it stored) win over the file's tags.
+        if let Some(values) = &replay_gain {
+            info.replay_gain = info.replay_gain.with_overrides(values);
+        }
         Loaded {
             path,
             decoder,
@@ -331,7 +342,11 @@ impl Player {
     /// Returns true when the thread should exit.
     fn handle(&mut self, msg: Msg) -> bool {
         match msg {
-            Msg::Load { id, path } => self.load(id, &path),
+            Msg::Load {
+                id,
+                path,
+                replay_gain,
+            } => self.load(id, &path, replay_gain),
             Msg::Play { id } => self.play(id),
             Msg::Pause { id } => {
                 if self.state == State::Playing {
@@ -344,7 +359,11 @@ impl Player {
                 self.ack(id);
             }
             Msg::Seek { id, position_ms } => self.seek(id, position_ms),
-            Msg::SetNext { id, path } => self.set_next(id, path),
+            Msg::SetNext {
+                id,
+                path,
+                replay_gain,
+            } => self.set_next(id, path, replay_gain),
             Msg::SetVolume { id, volume } => {
                 self.volume = volume.clamp(0.0, 1.0);
                 if let Some(stream) = &self.stream {
@@ -447,7 +466,7 @@ impl Player {
         )
     }
 
-    fn load(&mut self, id: Option<u64>, path: &str) {
+    fn load(&mut self, id: Option<u64>, path: &str, replay_gain: Option<ReplayGainValues>) {
         self.set_state(State::Stopped);
         self.track = None;
         self.next = None;
@@ -493,7 +512,12 @@ impl Player {
             }
         };
 
-        self.track = Some(Loaded::new(path.to_string(), decoder, converter));
+        self.track = Some(Loaded::new(
+            path.to_string(),
+            decoder,
+            converter,
+            replay_gain,
+        ));
         self.ack(id);
         self.emit(Event::TrackChanged {
             path: path.to_string(),
@@ -776,7 +800,12 @@ impl Player {
         self.emit_position();
     }
 
-    fn set_next(&mut self, id: Option<u64>, path: Option<String>) {
+    fn set_next(
+        &mut self,
+        id: Option<u64>,
+        path: Option<String>,
+        replay_gain: Option<ReplayGainValues>,
+    ) {
         let Some(path) = path else {
             self.next = None;
             self.ack(id);
@@ -807,7 +836,7 @@ impl Player {
                 return;
             }
         };
-        self.next = Some(Loaded::new(path, decoder, converter));
+        self.next = Some(Loaded::new(path, decoder, converter, replay_gain));
         self.ack(id);
     }
 

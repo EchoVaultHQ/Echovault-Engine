@@ -40,13 +40,14 @@ backend.
 | `shutdown` | | `ack`, then exit | implemented |
 | `list_devices` | | `devices` | implemented |
 | `set_device` | `device` (an id from `devices`, or `null` for the system default) | `ack` / `error` (`device_failed`) | implemented |
-| `load` | `path` | `ack`, then `track_changed`; `error` on failure | implemented |
+| `load` | `path`, optional `replay_gain` | `ack`, then `track_changed`; `error` on failure | implemented |
 | `play` / `pause` / `stop` | | `ack` | implemented |
 | `seek` | `position_ms` | `ack`, then one `position` | implemented |
 | `set_volume` | `volume` (0.0 to 1.0, linear; engine applies the taper) | `ack` | implemented |
+| `scan` | `paths` (1 to 5000) | one `scanned` per file, in order, then `scan_done` (no `ack`); `error` `bad_request` for an empty or oversized list | implemented |
 | `set_replaygain` | `mode` (`off`, `track`, `album`), `preamp_db` (optional, default 0, clamped to ±15) | `ack`, or `error` `bad_request` for a non-finite preamp | implemented |
 | `set_eq` | `gains_db` (exactly 10 numbers, dB, for 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16 kHz; clamped to ±24) | `ack`, or `error` `bad_request` for the wrong count | implemented |
-| `set_next` | `path` or `null` | `ack` / `error` (same codes as `load`; `bad_request` if nothing is loaded) | implemented |
+| `set_next` | `path` or `null`, optional `replay_gain` | `ack` / `error` (same codes as `load`; `bad_request` if nothing is loaded) | implemented |
 
 Unimplemented commands reply `error` with code `not_implemented`.
 
@@ -58,9 +59,16 @@ Playback semantics:
 - `seek` past the end is clamped; if playing, the track ends.
 - `set_device` while a track is loaded reopens the output and carries on from the same position. If the chosen device later disappears, the engine falls back to the system default (logged on stderr).
 - Volume is applied by the engine as `volume^3`.
+- Loudness scan: `scan` measures files without playing them, to EBU R128 / ITU-R BS.1770 (the `ebur128` crate, a port of libebur128 that passes the EBU TECH 3341 and 3342 tests). The files are decoded the way playback decodes them, so what is measured is what is heard (Opus with its header gain, AAC without its priming). Rules:
+  - `integrated_lufs` is the gated integrated loudness; `replaygain_gain_db` is the gain to reach the ReplayGain reference, -18 LUFS minus the loudness. `true_peak` is the oversampled peak (use it as the track's peak; it can be above 1.0 on loud masters); `sample_peak` is the highest sample.
+  - A mono file is counted as the two speakers it plays from (as the engine's remix does). The LFE channel is not counted; multichannel layouts follow the usual file orders (5.1: L R C LFE Ls Rs), and layouts the standard does not cover are an approximation.
+  - A file with no integrated loudness (silent, or shorter than one 400 ms block) reports an `error` instead of `loudness`, as does one that cannot be read. The scan carries on with the next file.
+  - `scan_done.album` is the loudness of all the files that measured, taken as one programme: the gating runs over all their blocks, it is not an average of the tracks. Send an album's files in one `scan` to get its album gain.
+  - Scans queue behind each other on their own thread, so playback is not interrupted, and run one file at a time (about 480 times real time on a release build here). They stop when the engine shuts down. There is no way to cancel one in the meantime.
+  - The engine does not write tags. The app stores the numbers (or writes tags itself) and hands them back with `load` or `set_next` as `replay_gain: {track_gain_db, track_peak, album_gain_db, album_peak}`; any value given replaces the file's tag of the same name, and values that make no sense are ignored. This lets an untagged file be levelled without rewriting the user's files.
 - ReplayGain: the engine reads the loudness tags a file carries and scales the audio by them, before the equaliser: `REPLAYGAIN_TRACK_GAIN`/`_PEAK`/`_ALBUM_GAIN`/`_ALBUM_PEAK` (Vorbis comments in FLAC and Ogg, ID3v2 `TXXX` in MP3, iTunes free-form atoms in M4A), and `R128_TRACK_GAIN`/`R128_ALBUM_GAIN` in Opus (Q7.8 dB against -23 LUFS, converted to the ReplayGain reference by adding 5 dB; `REPLAYGAIN_*` wins when a file has both). Rules:
   - `track` follows the track tags and falls back to the album ones; `album` the other way round. A file without either plays unchanged, the preamp included. `preamp_db` is added to a tagged gain.
-  - If the file states its peak and the gain would take it past full scale, the gain is cut so that the peak reaches exactly full scale. Cuts are never limited. Without a stated peak, the gain is applied as tagged.
+  - If the file states its peak and the gain would take it past full scale, the gain is cut so that the peak reaches exactly full scale. The rule is gain × peak ≤ 1, so for an ordinary file a cut is never touched, while a file whose peak is already above full scale is cut further. A stated peak above 16 or below 0 is ignored as a broken tag. Without a stated peak, the gain is applied as tagged.
   - Whatever happens, output that would exceed full scale is clamped to it when a boost is in play (ReplayGain above 1, or the equaliser). This is a hard clamp, not a limiter: a sound at the edge can distort. Flat, unboosted audio is never touched.
   - Each track of a gapless pair gets its own gain; the change is a step at the join. A `set_replaygain` while a track plays glides over about 10 ms.
   - The engine logs `replaygain +/-X dB on PATH` to stderr when it starts a track at a gain other than 0. It does not measure loudness: for files without tags the loudness scan is a separate command.
@@ -84,6 +92,8 @@ Playback semantics:
 | `track_changed` | `path` | a track was loaded, or the queued track (`set_next`) has started playing |
 | `ended` | | the loaded track played to its end |
 | `devices` | `devices: [{id, name, is_default}]` | reply to `list_devices` |
+| `scanned` | `id`, `path`, and `loudness: {integrated_lufs, loudness_range_lu, sample_peak, true_peak, replaygain_gain_db, duration_ms}` or `error` | one file of a `scan` |
+| `scan_done` | `id`, `album: {integrated_lufs, replaygain_gain_db, peak}` (absent if no file measured) | the last event of a `scan` |
 
 ## Error codes
 
