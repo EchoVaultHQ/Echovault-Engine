@@ -44,6 +44,7 @@ backend.
 | `play` / `pause` / `stop` | | `ack` | implemented |
 | `seek` | `position_ms` | `ack`, then one `position` | implemented |
 | `set_volume` | `volume` (0.0 to 1.0, linear; engine applies the taper) | `ack` | implemented |
+| `set_eq` | `gains_db` (exactly 10 numbers, dB, for 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16 kHz; clamped to ±24) | `ack`, or `error` `bad_request` for the wrong count | implemented |
 | `set_next` | `path` or `null` | `ack` / `error` (same codes as `load`; `bad_request` if nothing is loaded) | implemented |
 
 Unimplemented commands reply `error` with code `not_implemented`.
@@ -56,6 +57,7 @@ Playback semantics:
 - `seek` past the end is clamped; if playing, the track ends.
 - `set_device` while a track is loaded reopens the output and carries on from the same position. If the chosen device later disappears, the engine falls back to the system default (logged on stderr).
 - Volume is applied by the engine as `volume^3`.
+- Equaliser: ten peaking filters in series (Q 1.4, the RBJ cookbook coefficients that the Web Audio spec uses), so a preset sounds the same here as in the app's Web Audio path. It runs after the converter and before volume, at the device's rate. Gains glide to a new value over about 10 ms (no click), and all zeros is an exact bypass, bit for bit. The gains belong to the engine, not to a track: they persist across `load`, `set_next` joins and `set_device`. A change reaches the sound after the audio already buffered, up to about 500 ms. A band at or above half the device's sample rate is left flat.
 - Gapless: `set_next` queues one track behind the loaded one. The engine opens it at once, so errors come back on the `set_next` itself, and decodes about two seconds ahead. When the loaded track has been played out, the same output stream carries on with the queued one (no flush, no reopen): `track_changed` is sent when the device reaches the join, not when it is decoded, `position` then counts from the start of the new track with its `duration_ms`, and `ended` is sent only after the last track. The app should queue the next one when it sees `track_changed`. Rules:
   - The queued file may have any format: it is converted (channels, sample rate) to the format the output is already running, so a change between tracks needs no reopen. In shared mode that means a 44.1 kHz track after a 96 kHz one is resampled to 96 kHz.
   - A `set_next` that arrives while the loaded track is still audible still joins with no gap, even when the whole track is already buffered. One that arrives after it has been played out is too late: `ended` has already been sent and the app must `load`.

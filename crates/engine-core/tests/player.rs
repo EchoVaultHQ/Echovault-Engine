@@ -1105,3 +1105,166 @@ fn a_chain_of_three_tracks_can_be_queued_one_at_a_time() {
     );
     assert_eq!(track_changes(&events).len(), 1, "the second hand-off");
 }
+
+// ---- equaliser ----------------------------------------------------------
+
+/// The exact response, in dB, of a +12 dB peaking filter at 500 Hz (Q 1.4,
+/// 44.1 kHz) at 440 Hz.
+const EQ_440_AT_500_PLUS_12: f64 = 10.338;
+
+fn eq_gains(band: usize, db: f32) -> Vec<f32> {
+    let mut g = vec![0.0; 10];
+    g[band] = db;
+    g
+}
+
+fn rms(samples: &[f32]) -> f64 {
+    let sum: f64 = samples.iter().map(|&s| f64::from(s).powi(2)).sum();
+    (sum / samples.len() as f64).sqrt()
+}
+
+#[test]
+fn a_flat_equaliser_leaves_the_audio_bit_for_bit() {
+    let (mut h, captured) = capture_harness();
+    let id = h.send(Command::SetEq {
+        gains_db: vec![0.0; 10],
+    });
+    h.expect_ack(id);
+    h.load("sine_16_44100.flac");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    assert!(*captured.lock().unwrap() == decode_file("sine_16_44100.flac"));
+}
+
+#[test]
+fn the_equaliser_changes_the_sound_by_the_set_gain() {
+    // 440 Hz is inside the 500 Hz band (Q 1.4), so +12 dB there lifts it by
+    // 10.338 dB: the magnitude of the RBJ peaking filter at that frequency,
+    // worked out separately with numpy. Set after load, before play, to check
+    // the order does not matter.
+    let (mut h, captured) = capture_harness();
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::SetEq {
+        gains_db: eq_gains(4, 12.0),
+    });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+
+    let want = decode_file("sine_16_44100.flac");
+    let got = captured.lock().unwrap();
+    assert_eq!(got.len(), want.len());
+    // After the 10 ms glide and the filter's settling.
+    let db = 20.0 * (rms(&got[8_000..]) / rms(&want[8_000..])).log10();
+    assert!(
+        (db - EQ_440_AT_500_PLUS_12).abs() < 0.1,
+        "lifted by {db:.3} dB"
+    );
+    // A band elsewhere does nothing to this tone.
+    let (mut h, captured) = capture_harness();
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::SetEq {
+        gains_db: eq_gains(9, 12.0),
+    });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let db = 20.0 * (rms(&captured.lock().unwrap()[8_000..]) / rms(&want[8_000..])).log10();
+    assert!(
+        db.abs() < 0.2,
+        "16 kHz band moved a 440 Hz tone by {db:.3} dB"
+    );
+}
+
+#[test]
+fn the_equaliser_works_on_stereo_and_on_converted_audio() {
+    // A stereo 48 kHz Opus file, on a device that only does 44.1 kHz stereo:
+    // the filters run on what the device gets (after resampling).
+    let (mut h, captured) = capture_harness_on(Some((
+        vec![FormatRange {
+            channels: 2,
+            min_rate: 44_100,
+            max_rate: 44_100,
+        }],
+        StreamFormat {
+            sample_rate: 44_100,
+            channels: 2,
+        },
+    )));
+    let id = h.send(Command::SetEq {
+        gains_db: eq_gains(5, -12.0),
+    });
+    h.expect_ack(id);
+    h.load("stereo_48000.opus");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let got = captured.lock().unwrap();
+    assert!(got.iter().all(|s| s.is_finite()));
+    assert!(got.len() > 40_000, "{} samples", got.len());
+}
+
+#[test]
+fn set_eq_needs_ten_finite_gains() {
+    let mut h = Harness::unpaced();
+    for bad in [vec![], vec![0.0; 9], vec![0.0; 11]] {
+        let id = h.send(Command::SetEq { gains_db: bad });
+        let e = h.next();
+        assert_eq!(Harness::error_code(&e), ErrorCode::BadRequest);
+        assert!(matches!(e, Event::Error { id: got, .. } if got == Some(id)));
+    }
+    let mut nan = vec![0.0; 10];
+    nan[3] = f32::NAN;
+    h.send(Command::SetEq { gains_db: nan });
+    assert_eq!(Harness::error_code(&h.next()), ErrorCode::BadRequest);
+    let id = h.send(Command::SetEq {
+        gains_db: vec![0.0; 10],
+    });
+    h.expect_ack(id);
+}
+
+#[test]
+fn the_equaliser_carries_through_a_gapless_join_without_a_click() {
+    // One filter state runs through both tracks, so a sine that continues
+    // across the join stays a continuous sine after filtering.
+    let (mut h, captured, gaps) = gap_harness();
+    let id = h.send(Command::SetEq {
+        gains_db: eq_gains(4, 6.0),
+    });
+    h.expect_ack(id);
+    h.load("sine_16_44100.flac");
+    h.set_next("sine_16_44100.flac");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    assert!(gaps.lock().unwrap().is_empty(), "gap at the join");
+
+    let got = captured.lock().unwrap();
+    assert_eq!(got.len(), 44_100);
+    // Filtering adds gain (about 2x at +6 dB), never a jump at frame 22050.
+    let around = max_step(&got, 22_050 - 200, 22_050 + 200);
+    let before = max_step(&got, 12_000, 12_400);
+    assert!(
+        around < before * 1.05,
+        "step across the join {around} against {before} elsewhere"
+    );
+}
+
+#[test]
+fn a_new_device_keeps_the_gains() {
+    let (mut h, captured) = capture_harness();
+    let id = h.send(Command::SetEq {
+        gains_db: eq_gains(4, 12.0),
+    });
+    h.expect_ack(id);
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::SetDevice { device: None });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let want = decode_file("sine_16_44100.flac");
+    let got = captured.lock().unwrap();
+    let db = 20.0 * (rms(&got[8_000..]) / rms(&want[8_000..])).log10();
+    assert!(
+        (db - EQ_440_AT_500_PLUS_12).abs() < 0.1,
+        "lifted by {db:.3} dB"
+    );
+}

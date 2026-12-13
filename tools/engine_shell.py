@@ -5,7 +5,10 @@
     python tools/engine_shell.py --null       # no sound
 
 Commands:  load PATH | play | pause | stop | seek SECONDS | vol 0..1
-           devices | device N | device default | quit
+           eq PRESET | eq BAND DB | eq flat | devices | device N | device default | quit
+           (eq PRESET uses the app's presets: bass, treble, vocal, rock, pop, jazz,
+            classical, electronic, acoustic; eq BAND DB sets one band, 0 to 9 from
+            31 Hz to 16 kHz, e.g. "eq 4 12" lifts 500 Hz by 12 dB)
 Events are printed as they arrive; the position line updates in place.
 """
 import argparse
@@ -18,6 +21,22 @@ import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXE = "echovault-engine.exe" if os.name == "nt" else "echovault-engine"
+
+
+# The app's presets (src/frontend/utils/eqPresets.js), bands 31 Hz .. 16 kHz.
+EQ_PRESETS = {
+    "flat": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "bass": [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
+    "treble": [0, 0, 0, 0, 0, 1, 2, 4, 5, 6],
+    "vocal": [-2, -2, -1, 1, 3, 4, 3, 1, 0, -1],
+    "rock": [4, 3, 2, 0, -1, 0, 2, 3, 4, 4],
+    "pop": [-1, 1, 3, 3, 1, -1, -1, 1, 2, 2],
+    "jazz": [3, 2, 1, 2, -1, -1, 0, 1, 2, 3],
+    "classical": [4, 3, 2, 1, -1, -1, 0, 2, 3, 4],
+    "electronic": [5, 4, 1, 0, -2, 2, 1, 1, 4, 5],
+    "acoustic": [3, 3, 2, 1, 1, 2, 3, 3, 2, 2],
+}
+eq_gains = [0] * 10
 
 
 def main():
@@ -91,6 +110,18 @@ def main():
             send("seek", position_ms=int(float(rest) * 1000))
         elif cmd == "vol":
             send("set_volume", volume=float(rest))
+        elif cmd == "eq":
+            word = rest.lower()
+            parts = rest.split()
+            if word in EQ_PRESETS:
+                eq_gains[:] = EQ_PRESETS[word]
+            elif len(parts) == 2 and parts[0].isdigit() and int(parts[0]) < 10:
+                eq_gains[int(parts[0])] = float(parts[1])
+            else:
+                print("  eq flat | eq PRESET (" + ", ".join(EQ_PRESETS) + ") | eq BAND(0-9) DB")
+                continue
+            print("  eq now:", eq_gains)
+            send("set_eq", gains_db=eq_gains)
         elif cmd == "devices":
             send("list_devices")
         elif cmd == "device":

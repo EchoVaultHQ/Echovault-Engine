@@ -42,6 +42,12 @@ pub enum Command {
     SetVolume {
         volume: f32,
     },
+    /// Ten graphic-EQ gains in dB, for the bands 31, 62, 125, 250, 500, 1k, 2k,
+    /// 4k, 8k and 16 kHz (the app's `EQ_BANDS`). All zeros is flat and bypasses
+    /// the filters. Values are clamped to ±24 dB.
+    SetEq {
+        gains_db: Vec<f32>,
+    },
     ListDevices,
     /// Switch output device; `None` selects the system default.
     SetDevice {

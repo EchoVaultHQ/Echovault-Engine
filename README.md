@@ -60,7 +60,7 @@ short tones (half a second each) at half the engine's volume. It runs in parts:
 
 | Part | Needs | What it does |
 | --- | --- | --- |
-| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, shutdown. 35 checks, about 12 seconds |
+| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, the equaliser command, shutdown. 36 checks, about 12 seconds |
 | **B** | speakers or headphones | Plays every fixture on the real default device, then gapless joins and device switching. It asks you what you heard |
 | **C** | your own music | `--file PATH`, repeatable: plays each file, jumps to the middle, asks if it sounded right |
 | **C2** | your own music | `--transitions` with two or more `--file`: plays the last 5 seconds of each song joined to the next one, and asks if the change was seamless |
@@ -98,6 +98,13 @@ run into each other (a live album, a DJ mix, a classical work) if you have them:
 ```bash
 python tools/manual_check.py --part a --transitions --file "D:/Music/album/01.flac" --file "D:/Music/album/02.flac"
 ```
+
+**Equaliser.** B12 plays a 440 Hz tone flat, then with 500 Hz lifted by 12 dB,
+and asks if the second was clearly louder. The shell below has the app's presets,
+so a real song is the better test: `eq bass`, `eq vocal`, `eq flat`, or one band
+at a time with `eq 4 12`. Changes follow the music with up to half a second of
+delay (the audio already in the output buffer was filtered before the change).
+`eq flat` must sound exactly like it did before you touched anything.
 
 ### 4. Things only a long track can show
 
