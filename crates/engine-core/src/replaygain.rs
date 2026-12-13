@@ -23,6 +23,8 @@ pub struct Tags {
 const R128_TO_REPLAYGAIN_DB: f32 = 5.0;
 /// A tag asking for more than this is a broken tag, not a loud track.
 const MAX_TAG_GAIN_DB: f32 = 60.0;
+/// A stated peak above this (+24 dB over full scale) is a broken tag.
+const MAX_PEAK: f32 = 16.0;
 /// `preamp_db` is limited to this either way.
 pub const MAX_PREAMP_DB: f32 = 15.0;
 
@@ -57,6 +59,20 @@ impl Tags {
         tags
     }
 
+    /// These tags with the values the app supplied laid over them: any value
+    /// given replaces the file's. Values that are not sane (not finite, a gain
+    /// beyond ±60 dB, a peak that is not positive) are ignored, as they are
+    /// when read from a file.
+    pub fn with_overrides(mut self, v: &echovault_protocol::ReplayGainValues) -> Tags {
+        let gain = |g: Option<f32>| g.filter(|g| g.is_finite() && g.abs() <= MAX_TAG_GAIN_DB);
+        let peak = |p: Option<f32>| p.filter(|p| p.is_finite() && *p > 0.0 && *p <= MAX_PEAK);
+        self.track_gain_db = gain(v.track_gain_db).or(self.track_gain_db);
+        self.album_gain_db = gain(v.album_gain_db).or(self.album_gain_db);
+        self.track_peak = peak(v.track_peak).or(self.track_peak);
+        self.album_peak = peak(v.album_peak).or(self.album_peak);
+        self
+    }
+
     /// The gain to use for `mode`: (dB, the peak that goes with it). A track
     /// without the wanted tag falls back to the other one, so a half-tagged
     /// library still gets levelled.
@@ -74,8 +90,9 @@ impl Tags {
     /// has no tags (untagged files play unchanged, whatever the preamp).
     ///
     /// The preamp is added to the tagged gain. If the file states its peak and
-    /// the gain would push it past full scale, the gain is reduced until the
-    /// peak just reaches it: ReplayGain's rule against clipping.
+    /// the gain times the peak would pass full scale, the gain is reduced until
+    /// the peak just reaches it: ReplayGain's rule against clipping. (For a
+    /// file whose peak is already above full scale, that can reduce a cut too.)
     pub fn linear_gain(&self, mode: Mode, preamp_db: f32) -> f32 {
         let Some((gain_db, peak)) = self.chosen(mode) else {
             return 1.0;
@@ -106,7 +123,7 @@ fn parse_gain_db(text: &str) -> Option<f32> {
 
 fn parse_peak(text: &str) -> Option<f32> {
     let value: f32 = text.trim().replace(',', ".").parse().ok()?;
-    (value.is_finite() && value > 0.0).then_some(value)
+    (value.is_finite() && value > 0.0 && value <= MAX_PEAK).then_some(value)
 }
 
 /// Opus `R128_TRACK_GAIN`: an integer, Q7.8 dB, relative to -23 LUFS.
@@ -177,7 +194,7 @@ mod tests {
         for text in ["", "loud", "dB", "NaN dB", "inf", "-99 dB", "1e30"] {
             assert_eq!(parse_gain_db(text), None, "{text:?}");
         }
-        for text in ["", "x", "0", "-0.5", "NaN", "inf"] {
+        for text in ["", "x", "0", "-0.5", "NaN", "inf", "99", "16.5"] {
             assert_eq!(parse_peak(text), None, "{text:?}");
         }
         assert_eq!(parse_peak("0.988553"), Some(0.988553));

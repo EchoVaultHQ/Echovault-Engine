@@ -432,6 +432,32 @@ def part_a(exe, report):
 
         check(report, "A21", "set_replaygain: reads the tags of every format and applies them", replaygain_protocol)
 
+        def scan_check():
+            eng.drain()
+            good = fixture("sine_16_44100.flac")
+            missing = fixture("does-not-exist.flac")
+            sid = eng.send("scan", paths=[good, missing, fixture("sine_44100.mp3")])
+            got = []
+            end = time.time() + 20
+            while time.time() < end:
+                ev = eng.wait(lambda e: e["event"] in ("scanned", "scan_done") and e.get("id") == sid, 1.0)
+                if ev:
+                    got.append(ev)
+                    if ev["event"] == "scan_done":
+                        break
+            expect(got and got[-1]["event"] == "scan_done", f"no scan_done: {got}")
+            scanned = [e for e in got if e["event"] == "scanned"]
+            expect(len(scanned) == 3, f"{len(scanned)} scanned events")
+            first = scanned[0]["loudness"]
+            # 0.5 s of a 0.5-amplitude mono tone played from both speakers: about -6 LUFS.
+            expect(-8.5 < first["integrated_lufs"] < -3.5, f"loudness {first}")
+            expect(abs(first["replaygain_gain_db"] - (-18 - first["integrated_lufs"])) < 0.01, f"gain {first}")
+            expect(scanned[1].get("error") and "loudness" not in scanned[1], f"missing file: {scanned[1]}")
+            expect(got[-1].get("album"), "no album")
+            return f"OK: {first['integrated_lufs']:.1f} LUFS, gain {first['replaygain_gain_db']:+.1f} dB; a missing file is reported; album {got[-1]['album']['integrated_lufs']:.1f} LUFS"
+
+        check(report, "A22", "scan: measures loudness, reports a bad file, gives the album", scan_check)
+
         def shutdown():
             r = eng.request("shutdown")
             expect(r and r["event"] == "ack", f"shutdown: {r}")

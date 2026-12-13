@@ -6,7 +6,9 @@
 
 Commands:  load PATH | play | pause | stop | seek SECONDS | vol 0..1
            eq PRESET | eq BAND DB | eq flat | rg off|track|album [PREAMP_DB]
-           devices | device N | device default | quit
+           scan PATH [PATH...] | devices | device N | device default | quit
+           (scan measures loudness (EBU R128) without playing: one line per file,
+            then the album; the gain it prints is what ReplayGain would apply)
            (rg follows the ReplayGain tags in the file; the engine logs the gain it
             applies, e.g. "replaygain -6.50 dB on ...", and plays untagged files as is)
            (eq PRESET uses the app's presets: bass, treble, vocal, rock, pop, jazz,
@@ -18,6 +20,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import threading
@@ -81,6 +84,17 @@ def main():
                 print()
                 for i, d in enumerate(devices):
                     print(f"  {i}: {d['name']}{'  (default)' if d['is_default'] else ''}")
+            elif ev["event"] == "scanned":
+                name = pathlib.Path(ev["path"]).name
+                if "loudness" in ev:
+                    l = ev["loudness"]
+                    print(f"\n  {name}\n      {l['integrated_lufs']:.1f} LUFS   range {l['loudness_range_lu']:.1f} LU   "
+                          f"true peak {l['true_peak']:.3f}   ReplayGain {l['replaygain_gain_db']:+.2f} dB   {l['duration_ms'] / 1000:.0f} s")
+                else:
+                    print(f"\n  {name}: {ev.get('error')}")
+            elif ev["event"] == "scan_done":
+                a = ev.get("album")
+                print("\n  album: " + (f"{a['integrated_lufs']:.1f} LUFS, ReplayGain {a['replaygain_gain_db']:+.2f} dB, peak {a['peak']:.3f}" if a else "nothing measured"))
             elif ev["event"] == "ack":
                 pass
             else:
@@ -125,6 +139,16 @@ def main():
                 continue
             print("  eq now:", eq_gains)
             send("set_eq", gains_db=eq_gains)
+        elif cmd == "scan":
+            # Paths with spaces are quoted: scan "a b.flac" "c.flac" (or one unquoted path).
+            raw = line.partition(" ")[2]
+            found = re.findall(r'"([^"]+)"|(\S+)', raw)
+            paths = [str(pathlib.Path(q or u).resolve()) for q, u in found]
+            if paths:
+                send("scan", paths=paths)
+                print("  scanning... (results arrive as the files finish)")
+            else:
+                print("  scan PATH [PATH...]")
         elif cmd == "rg":
             parts = rest.split()
             if parts and parts[0] in ("off", "track", "album"):

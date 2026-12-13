@@ -27,6 +27,11 @@ pub enum Command {
     Ping,
     Load {
         path: String,
+        /// Loudness values from the app's own database (see `scan`). Any field
+        /// given here replaces the file's tag of the same name, so an untagged
+        /// file can still be levelled without the app rewriting the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay_gain: Option<ReplayGainValues>,
     },
     Play,
     Pause,
@@ -37,6 +42,17 @@ pub enum Command {
     /// Queue the next track for gapless hand-off; `None` clears it.
     SetNext {
         path: Option<String>,
+        /// Same as on `load`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay_gain: Option<ReplayGainValues>,
+    },
+    /// Measure the loudness of files (EBU R128 / ITU-R BS.1770) without
+    /// playing them. One `scanned` event per file, in order, then one
+    /// `scan_done` with the loudness of the files taken as an album. Scans
+    /// queue behind each other and run on their own thread, so playback is
+    /// not interrupted.
+    Scan {
+        paths: Vec<String>,
     },
     /// Linear 0.0..=1.0. The engine applies the perceptual taper.
     SetVolume {
@@ -64,6 +80,44 @@ pub enum Command {
         device: Option<String>,
     },
     Shutdown,
+}
+
+/// ReplayGain values, in the units the tags use: gains in dB, peaks linear.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReplayGainValues {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_gain_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_peak: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_gain_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_peak: Option<f32>,
+}
+
+/// What a `scan` found for one file.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Loudness {
+    /// Gated integrated loudness, LUFS.
+    pub integrated_lufs: f64,
+    /// Loudness range, LU.
+    pub loudness_range_lu: f64,
+    /// Highest sample, linear (1.0 is full scale).
+    pub sample_peak: f64,
+    /// Highest inter-sample (oversampled) peak, linear. Use this as the peak.
+    pub true_peak: f64,
+    /// The ReplayGain track gain: -18 LUFS minus the loudness.
+    pub replaygain_gain_db: f64,
+    pub duration_ms: u64,
+}
+
+/// The files of one `scan`, measured as a single album.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AlbumLoudness {
+    pub integrated_lufs: f64,
+    pub replaygain_gain_db: f64,
+    /// The highest true peak of the files.
+    pub peak: f64,
 }
 
 /// Which ReplayGain tags `set_replaygain` follows.
@@ -103,6 +157,23 @@ pub enum Event {
     Ended,
     Devices {
         devices: Vec<DeviceInfo>,
+    },
+    /// One file of a `scan`: `loudness` on success, otherwise `error` says why
+    /// (not found, unsupported, silent, shorter than 0.4 s...).
+    Scanned {
+        id: Option<u64>,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loudness: Option<Loudness>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The last event of a `scan`. `album` is the loudness of the files that
+    /// measured, taken together; absent when none did.
+    ScanDone {
+        id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        album: Option<AlbumLoudness>,
     },
 }
 
@@ -169,6 +240,83 @@ mod tests {
         // An unknown mode is refused, not guessed.
         assert!(
             serde_json::from_str::<Request>(r#"{"cmd":"set_replaygain","mode":"loud"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn scan_and_supplied_gain_have_the_wire_forms_the_docs_give() {
+        let scan: Request =
+            serde_json::from_str(r#"{"id":4,"cmd":"scan","paths":["a.flac","b.flac"]}"#).unwrap();
+        assert_eq!(
+            scan.command,
+            Command::Scan {
+                paths: vec!["a.flac".into(), "b.flac".into()]
+            }
+        );
+
+        // `load` without gain values is the old form and still parses.
+        let load: Request = serde_json::from_str(r#"{"cmd":"load","path":"a.flac"}"#).unwrap();
+        assert_eq!(
+            load.command,
+            Command::Load {
+                path: "a.flac".into(),
+                replay_gain: None
+            }
+        );
+        let load: Request = serde_json::from_str(
+            r#"{"cmd":"load","path":"a.flac","replay_gain":{"track_gain_db":-4.5,"track_peak":0.9}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load.command,
+            Command::Load {
+                path: "a.flac".into(),
+                replay_gain: Some(ReplayGainValues {
+                    track_gain_db: Some(-4.5),
+                    track_peak: Some(0.9),
+                    ..Default::default()
+                }),
+            }
+        );
+        // And the old form serialises without the new field.
+        let json = serde_json::to_string(&Command::Load {
+            path: "a.flac".into(),
+            replay_gain: None,
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"cmd":"load","path":"a.flac"}"#);
+
+        let scanned = Event::Scanned {
+            id: Some(4),
+            path: "a.flac".into(),
+            loudness: Some(Loudness {
+                integrated_lufs: -9.5,
+                loudness_range_lu: 5.0,
+                sample_peak: 0.99,
+                true_peak: 1.01,
+                replaygain_gain_db: -8.5,
+                duration_ms: 1000,
+            }),
+            error: None,
+        };
+        let json = serde_json::to_string(&scanned).unwrap();
+        assert!(
+            json.starts_with(
+                r#"{"event":"scanned","id":4,"path":"a.flac","loudness":{"integrated_lufs":-9.5"#
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("error"), "{json}");
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), scanned);
+        let failed = Event::Scanned {
+            id: None,
+            path: "x".into(),
+            loudness: None,
+            error: Some("no".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            r#"{"event":"scanned","id":null,"path":"x","error":"no"}"#
         );
     }
 

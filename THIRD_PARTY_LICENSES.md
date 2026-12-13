@@ -11,6 +11,7 @@ first (see `docs/PLAN.md`, "Licence rules").
 | symphonia | 0.6 | MPL-2.0 | Demux + decode: FLAC, WAV, AIFF, MP3, AAC and ALAC (M4A), Ogg Vorbis. Unmodified, used as a library |
 | rubato, audioadapter, audioadapter-buffers | 1.0 / 2.0 | MIT | Sample rate conversion (FFT resampler) |
 | symphonia-adapter-libopus | 0.3 | MIT OR Apache-2.0 | Opus decoding inside symphonia (symphonia has none of its own) |
+| ebur128 | 0.1 | MIT | EBU R128 / ITU-R BS.1770 loudness measurement (a Rust port of libebur128) |
 | opusic-sys (bundled libopus 1.x) | 0.7 | BSD-3-Clause | The libopus decoder, compiled from source into the binary with `cmake`. Not linked from the system |
 | cpal | 0.18 | Apache-2.0 | Shared-mode device output (and its platform bindings: `windows`, `coreaudio-rs`, `alsa`) |
 

@@ -7,11 +7,15 @@
 pub mod convert;
 pub mod decoder;
 pub mod dsp;
+pub mod loudness;
 pub mod mp4_gapless;
 mod player;
 pub mod replaygain;
 
-use std::sync::mpsc::{self, Sender};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use echovault_protocol::{Command, ErrorCode, Event, Request, PROTOCOL_VERSION};
@@ -24,6 +28,60 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Engine {
     events: Sender<Event>,
     player: Option<(Sender<Msg>, JoinHandle<()>)>,
+    /// Loudness scans run on their own thread, started with the first one.
+    scanner: Option<(Sender<ScanJob>, JoinHandle<()>)>,
+    /// Set when the engine stops, so that a long scan ends at its next packet.
+    cancel: Arc<AtomicBool>,
+}
+
+struct ScanJob {
+    id: Option<u64>,
+    paths: Vec<String>,
+}
+
+/// More paths than this in one `scan` is a mistake (batch them).
+const MAX_SCAN_PATHS: usize = 5000;
+
+/// Measure each file of each job in turn, reporting as it goes.
+fn scan_worker(jobs: Receiver<ScanJob>, events: Sender<Event>, cancel: Arc<AtomicBool>) {
+    for job in jobs {
+        let mut measured = Vec::new();
+        for path in &job.paths {
+            let event = match loudness::measure(Path::new(path), &cancel) {
+                Err(loudness::ScanError::Cancelled) => return,
+                Err(e) => Event::Scanned {
+                    id: job.id,
+                    path: path.clone(),
+                    loudness: None,
+                    error: Some(e.to_string()),
+                },
+                Ok(m) => match m.loudness() {
+                    Ok(l) => {
+                        measured.push(m);
+                        Event::Scanned {
+                            id: job.id,
+                            path: path.clone(),
+                            loudness: Some(l),
+                            error: None,
+                        }
+                    }
+                    Err(why) => Event::Scanned {
+                        id: job.id,
+                        path: path.clone(),
+                        loudness: None,
+                        error: Some(why),
+                    },
+                },
+            };
+            if events.send(event).is_err() {
+                return;
+            }
+        }
+        let album = loudness::album(&measured.iter().collect::<Vec<_>>());
+        if events.send(Event::ScanDone { id: job.id, album }).is_err() {
+            return;
+        }
+    }
 }
 
 impl Engine {
@@ -39,6 +97,8 @@ impl Engine {
         Engine {
             events,
             player: Some((tx, handle)),
+            scanner: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -83,7 +143,14 @@ impl Engine {
             }
             Command::Hello { .. } => self.emit(Event::Ack { id }),
             Command::Ping => self.emit(Event::Pong),
-            Command::Load { path } => self.forward(id, Msg::Load { id, path }),
+            Command::Load { path, replay_gain } => self.forward(
+                id,
+                Msg::Load {
+                    id,
+                    path,
+                    replay_gain,
+                },
+            ),
             Command::Play => self.forward(id, Msg::Play { id }),
             Command::Pause => self.forward(id, Msg::Pause { id }),
             Command::Stop => self.forward(id, Msg::Stop { id }),
@@ -131,7 +198,15 @@ impl Engine {
             }
             Command::ListDevices => self.forward(id, Msg::ListDevices { id }),
             Command::SetDevice { device } => self.forward(id, Msg::SetDevice { id, device }),
-            Command::SetNext { path } => self.forward(id, Msg::SetNext { id, path }),
+            Command::SetNext { path, replay_gain } => self.forward(
+                id,
+                Msg::SetNext {
+                    id,
+                    path,
+                    replay_gain,
+                },
+            ),
+            Command::Scan { paths } => self.scan(id, paths),
             Command::Shutdown => {
                 self.shutdown(id);
                 return true;
@@ -140,8 +215,41 @@ impl Engine {
         false
     }
 
+    fn scan(&mut self, id: Option<u64>, paths: Vec<String>) {
+        if paths.is_empty() || paths.len() > MAX_SCAN_PATHS {
+            self.emit(Event::Error {
+                id,
+                code: ErrorCode::BadRequest,
+                message: format!("scan needs between 1 and {MAX_SCAN_PATHS} paths"),
+            });
+            return;
+        }
+        if self.scanner.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let (events, cancel) = (self.events.clone(), self.cancel.clone());
+            let handle = thread::Builder::new()
+                .name("scanner".into())
+                .spawn(move || scan_worker(rx, events, cancel))
+                .expect("spawn scanner thread");
+            self.scanner = Some((tx, handle));
+        }
+        if let Some((tx, _)) = &self.scanner {
+            let _ = tx.send(ScanJob { id, paths });
+        }
+    }
+
+    /// End the scanner: stop at the next packet and wait for the thread.
+    fn stop_scanner(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some((tx, handle)) = self.scanner.take() {
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
+
     /// Stop the player thread and wait for it. It sends the `ack`.
     fn shutdown(&mut self, id: Option<u64>) {
+        self.stop_scanner();
         match self.player.take() {
             Some((tx, handle)) => {
                 let _ = tx.send(Msg::Shutdown { id });
@@ -154,6 +262,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.stop_scanner();
         // stdin closed without a shutdown request: still stop the thread.
         if let Some((tx, handle)) = self.player.take() {
             drop(tx);
