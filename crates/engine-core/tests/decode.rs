@@ -32,6 +32,10 @@ const FIXTURES: &[(&str, u32, u16, Option<u32>, bool)] = &[
     ("stereo_16_44100.flac", 44_100, 2, Some(16), true),
     ("sine_16_44100.wav", 44_100, 1, Some(16), true),
     ("sine_24_48000.wav", 48_000, 1, Some(24), true),
+    ("sine_16_44100.aiff", 44_100, 1, Some(16), true),
+    ("sine_24_48000.aiff", 48_000, 1, Some(24), true),
+    ("sine_16_44100_alac.m4a", 44_100, 1, Some(16), true),
+    ("sine_24_48000_alac.m4a", 48_000, 1, Some(24), true),
     ("sine_44100.ogg", 44_100, 1, None, false),
     ("sine_44100.mp3", 44_100, 1, None, false),
     ("sine_44100.m4a", 44_100, 1, None, false),
@@ -86,6 +90,10 @@ fn lossless_files_decode_to_the_exact_sine() {
         "sine_16_44100.wav",
         "sine_24_48000.wav",
         "sine_16_44100.flac",
+        "sine_16_44100.aiff",
+        "sine_24_48000.aiff",
+        "sine_16_44100_alac.m4a",
+        "sine_24_48000_alac.m4a",
     ] {
         let (samples, dec) = decode_all(name);
         let rate = dec.info().sample_rate;
@@ -154,6 +162,10 @@ fn lossless_seek_lands_on_the_exact_frame() {
         "sine_16_44100.flac",
         "sine_24_96000.flac",
         "sine_16_44100.wav",
+        "sine_16_44100.aiff",
+        "sine_24_48000.aiff",
+        "sine_16_44100_alac.m4a",
+        "sine_24_48000_alac.m4a",
     ] {
         let mut dec = Decoder::open(&fixture(name)).unwrap();
         let rate = dec.info().sample_rate;
@@ -417,5 +429,42 @@ fn aac_seek_works_after_reading_and_after_reaching_the_end() {
         let mut got = Vec::new();
         while dec.read(&mut got).unwrap().is_some() {}
         assert_eq!(got.len(), reference.len() - target as usize, "@ {target}");
+    }
+}
+
+#[test]
+fn alac_reports_its_bit_depth_and_aiff_is_big_endian_pcm() {
+    for (name, depth) in [
+        ("sine_16_44100_alac.m4a", 16),
+        ("sine_24_48000_alac.m4a", 24),
+        ("sine_16_44100.aiff", 16),
+        ("sine_24_48000.aiff", 24),
+    ] {
+        let dec = Decoder::open(&fixture(name)).unwrap();
+        assert_eq!(dec.info().bit_depth, Some(depth), "{name}");
+        assert_eq!(dec.info().duration_ms(), Some(500), "{name}");
+    }
+}
+
+#[test]
+fn alac_gapless_data_trims_a_lossless_stream_exactly() {
+    // The same ALAC audio, told to skip 1000 frames and play 20000. Lossless
+    // means the result must be the untrimmed decode, sliced, bit for bit.
+    let (full, _) = decode_all("sine_16_44100_alac.m4a");
+    let (trimmed, dec) = decode_all("sine_16_44100_alac_smpb.m4a");
+    assert_eq!(dec.info().total_frames, Some(20_000));
+    assert!(
+        trimmed == full[1_000..21_000],
+        "not the untrimmed decode, sliced"
+    );
+
+    // And seeking inside it lands on the exact frame.
+    let mut dec = Decoder::open(&fixture("sine_16_44100_alac_smpb.m4a")).unwrap();
+    for target in [0u64, 1, 7_777, 19_999] {
+        dec.seek_frames(target).unwrap();
+        assert_eq!(dec.position_frames(), target);
+        let mut got = Vec::new();
+        while dec.read(&mut got).unwrap().is_some() {}
+        assert!(got == trimmed[target as usize..], "seek to {target}");
     }
 }

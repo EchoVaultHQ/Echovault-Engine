@@ -6,7 +6,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_OPUS};
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_OPUS};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
@@ -114,6 +114,21 @@ pub struct Decoder {
     primed: bool,
 }
 
+/// Symphonia does not report ALAC's bit depth, but the codec's config block
+/// (Apple's `ALACSpecificConfig`: frame length u32, compatible version u8, then
+/// the bit depth u8) has it.
+fn alac_bit_depth(params: &symphonia::core::codecs::audio::AudioCodecParameters) -> Option<u32> {
+    if params.codec != CODEC_ID_ALAC {
+        return None;
+    }
+    params
+        .extra_data
+        .as_deref()
+        .and_then(|d| d.get(5))
+        .map(|&b| u32::from(b))
+        .filter(|b| matches!(b, 16 | 20 | 24 | 32))
+}
+
 fn map_error(err: SymError) -> DecodeError {
     match err {
         SymError::Unsupported(m) => DecodeError::Unsupported(m.to_string()),
@@ -189,7 +204,7 @@ impl Decoder {
         // AAC in MP4: the encoder's priming and padding are in the stream, and
         // only the file's own gapless data says where the audio really is.
         let (mut lead_trim, mut end_raw, mut total_frames) = (0, None, total_frames);
-        if params.codec == CODEC_ID_AAC {
+        if params.codec == CODEC_ID_AAC || params.codec == CODEC_ID_ALAC {
             if let Some(g) = crate::mp4_gapless::read(path, sample_rate) {
                 lead_trim = g.delay;
                 end_raw = Some(g.delay + g.length);
@@ -205,7 +220,7 @@ impl Decoder {
         let info = TrackInfo {
             sample_rate,
             channels,
-            bit_depth: params.bits_per_sample,
+            bit_depth: params.bits_per_sample.or_else(|| alac_bit_depth(params)),
             total_frames,
         };
         let track_id = track.id;

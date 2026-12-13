@@ -43,6 +43,31 @@ def write_aac(name, rate, freqs):
             container.mux(packet)
 
 
+def write_alac(name, rate, bits):
+    """Apple Lossless in an M4A. 24-bit goes in as left-justified 32-bit."""
+    import av
+
+    data = sine(rate, [440])
+    if bits == 16:
+        pcm = (data * 32767).astype(np.int16).reshape(1, -1)
+        fmt = "s16p"
+    else:
+        pcm = (data * 8388607).astype(np.int32).reshape(1, -1) << 8
+        fmt = "s32p"
+    with av.open(str(OUT / name), "w", format="ipod") as container:
+        stream = container.add_stream("alac", rate=rate)
+        stream.cctx.layout = "mono"
+        stream.cctx.format = fmt
+        if bits == 24:
+            stream.cctx.bits_per_raw_sample = 24
+        frame = av.AudioFrame.from_ndarray(pcm, format=fmt, layout="mono")
+        frame.sample_rate = rate
+        for packet in stream.encode(frame):
+            container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+
+
 def write_opus(name, freqs):
     import av
 
@@ -141,6 +166,14 @@ def main():
     base = OUT / "sine_44100.m4a"
     patch_edit_list(base, OUT / "sine_44100_elst.m4a", 22050, 1024)
     add_itunsmpb(base, OUT / "sine_44100_smpb.m4a", 1024, 478, 22050)
+    write_alac("sine_16_44100_alac.m4a", 44100, 16)
+    write_alac("sine_24_48000_alac.m4a", 48000, 24)
+    write_sf("sine_16_44100.aiff", 44100, [440], "AIFF", "PCM_16")
+    write_sf("sine_24_48000.aiff", 48000, [440], "AIFF", "PCM_24")
+    # ALAC has no encoder delay, so this only says "skip 1000 frames at the
+    # start and play 20000": lossless, so the trimmed output must equal the
+    # untrimmed one, sliced, bit for bit.
+    add_itunsmpb(OUT / "sine_16_44100_alac.m4a", OUT / "sine_16_44100_alac_smpb.m4a", 1000, 2050, 20000)
     write_opus("sine_48000.opus", [440])
     write_opus("stereo_48000.opus", [440, 880])
 

@@ -283,6 +283,27 @@ fn an_m4a_with_gapless_data_plays_exactly_its_audio() {
 }
 
 #[test]
+fn alac_and_aiff_reach_the_output_bit_for_bit() {
+    for name in [
+        "sine_16_44100_alac.m4a",
+        "sine_24_48000_alac.m4a",
+        "sine_16_44100.aiff",
+        "sine_24_48000.aiff",
+        "sine_16_44100_alac_smpb.m4a",
+    ] {
+        let (mut h, captured) = capture_harness();
+        h.load(name);
+        h.send(Command::Play);
+        h.until(|e| *e == Event::Ended);
+        let want = decode_file(name);
+        assert!(
+            *captured.lock().unwrap() == want,
+            "{name}: output differs from a direct decode"
+        );
+    }
+}
+
+#[test]
 fn opus_plays_through_with_the_right_length() {
     let (mut h, captured) = capture_harness();
     h.load("stereo_48000.opus");
