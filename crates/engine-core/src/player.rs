@@ -4,6 +4,12 @@
 //! the event channel. While playing it keeps the output ring buffer fed and
 //! reports position from frames the device actually took, never from the
 //! decoder's read position.
+//!
+//! Gapless: `set_next` queues a second track. Its decoder is opened at once and
+//! about two seconds of it are decoded ahead of time. When the first track has
+//! been written out, the same output stream carries on with the second one: no
+//! flush, no reopen. The device clock (`frames_played`) says when the join is
+//! reached, and only then is `track_changed` sent.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -36,6 +42,10 @@ pub enum Msg {
         id: Option<u64>,
         position_ms: u64,
     },
+    SetNext {
+        id: Option<u64>,
+        path: Option<String>,
+    },
     SetVolume {
         id: Option<u64>,
         volume: f32,
@@ -54,6 +64,10 @@ pub enum Msg {
 
 const POSITION_EVERY: Duration = Duration::from_millis(100);
 const TICK_WHILE_PLAYING: Duration = Duration::from_millis(5);
+/// How much of a queued track is decoded before it is needed.
+const PREBUFFER: Duration = Duration::from_secs(2);
+/// Packets decoded per tick while prebuffering, so playback is never starved.
+const PREBUFFER_PACKETS_PER_TICK: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -63,6 +77,7 @@ enum State {
 }
 
 struct Loaded {
+    path: String,
     decoder: Decoder,
     info: TrackInfo,
     /// File format to device format (channels, sample rate); a no-op when equal.
@@ -74,10 +89,100 @@ struct Loaded {
     pending_off: usize,
     /// The decoder has no more packets.
     eof: bool,
-    /// Frame index that corresponds to `frames_played() == 0` (the last seek).
+    /// File frame that plays when the device has played `start_at` frames (the last seek).
     base_frame: u64,
-    /// Frames (device rate) handed to the ring since the last flush.
-    written_frames: u64,
+    /// Device frames written to the output, since its last flush, before this
+    /// track's first frame. Zero for the track that was loaded; for a queued
+    /// track it is where the previous one ends.
+    start_at: u64,
+    /// The same count once the whole track is in the ring; `None` while it still
+    /// has audio to write.
+    end_at: Option<u64>,
+}
+
+impl Loaded {
+    fn new(path: String, decoder: Decoder, converter: Converter) -> Loaded {
+        let info = decoder.info().clone();
+        Loaded {
+            path,
+            decoder,
+            info,
+            converter,
+            raw: Vec::new(),
+            pending: Vec::new(),
+            pending_off: 0,
+            eof: false,
+            base_frame: 0,
+            start_at: 0,
+            end_at: None,
+        }
+    }
+
+    /// Back to the first frame with nothing buffered. Used for a queued track
+    /// whose pre-decoded audio is stale (after a seek or a device change).
+    fn restart(&mut self) -> Result<(), DecodeError> {
+        self.decoder.seek_frames(0)?;
+        self.converter.reset();
+        self.pending.clear();
+        self.pending_off = 0;
+        self.eof = false;
+        self.base_frame = 0;
+        self.start_at = 0;
+        self.end_at = None;
+        Ok(())
+    }
+
+    /// Decode one packet and append it, converted, to `pending`.
+    fn decode_more(&mut self) -> Result<(), DecodeError> {
+        let convert_failed = |e: String| DecodeError::Failed(format!("format conversion: {e}"));
+        self.raw.clear();
+        if self.decoder.read(&mut self.raw)?.is_some() {
+            self.converter
+                .process(&self.raw, &mut self.pending)
+                .map_err(convert_failed)
+        } else {
+            self.eof = true;
+            self.converter
+                .finish(&mut self.pending)
+                .map_err(convert_failed)
+        }
+    }
+}
+
+enum Feed {
+    /// The ring is full; try again next tick.
+    RingFull,
+    /// Everything the track has is in the ring.
+    Drained,
+}
+
+/// Move a track's audio into the ring until the ring is full or the track has
+/// no more. `written_total` counts device frames since the ring was last flushed.
+fn feed(
+    track: &mut Loaded,
+    stream: &mut OutputStream,
+    written_total: &mut u64,
+) -> Result<Feed, DecodeError> {
+    // Frames are counted in the device's format, which is what the ring holds.
+    let channels = usize::from(stream.format().channels);
+    loop {
+        if track.pending_off < track.pending.len() {
+            let taken = stream.write(&track.pending[track.pending_off..]);
+            track.pending_off += taken;
+            *written_total += (taken / channels) as u64;
+            if track.pending_off < track.pending.len() {
+                return Ok(Feed::RingFull);
+            }
+        }
+        track.pending.clear();
+        track.pending_off = 0;
+
+        if track.eof {
+            track.end_at = Some(*written_total);
+            return Ok(Feed::Drained);
+        }
+        track.decode_more()?;
+    }
 }
 
 struct Player {
@@ -86,7 +191,12 @@ struct Player {
     stream: Option<OutputStream>,
     /// The format the stream was opened for; the device may run another.
     stream_request: Option<StreamFormat>,
+    /// What the device is playing (or was last asked to play).
     track: Option<Loaded>,
+    /// The queued track: pre-decoded now, played when `track` has been played out.
+    next: Option<Loaded>,
+    /// Device frames written since the last flush, across both tracks.
+    written_total: u64,
     state: State,
     volume: f32,
     events: Sender<Event>,
@@ -106,6 +216,8 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
         stream: None,
         stream_request: None,
         track: None,
+        next: None,
+        written_total: 0,
         state: State::Stopped,
         volume: 0.5,
         events,
@@ -172,6 +284,7 @@ impl Player {
                 self.ack(id);
             }
             Msg::Seek { id, position_ms } => self.seek(id, position_ms),
+            Msg::SetNext { id, path } => self.set_next(id, path),
             Msg::SetVolume { id, volume } => {
                 self.volume = volume.clamp(0.0, 1.0);
                 if let Some(stream) = &self.stream {
@@ -258,6 +371,7 @@ impl Player {
     fn load(&mut self, id: Option<u64>, path: &str) {
         self.set_state(State::Stopped);
         self.track = None;
+        self.next = None;
 
         let decoder = match Decoder::open(Path::new(path)) {
             Ok(d) => d,
@@ -278,6 +392,7 @@ impl Player {
         };
 
         let reusable = self.stream.is_some() && self.stream_request == Some(format);
+        self.written_total = 0;
         if reusable {
             if let Some(stream) = &self.stream {
                 stream.flush();
@@ -298,17 +413,7 @@ impl Player {
             }
         };
 
-        self.track = Some(Loaded {
-            decoder,
-            info,
-            converter,
-            raw: Vec::new(),
-            pending: Vec::new(),
-            pending_off: 0,
-            eof: false,
-            base_frame: 0,
-            written_frames: 0,
-        });
+        self.track = Some(Loaded::new(path.to_string(), decoder, converter));
         self.ack(id);
         self.emit(Event::TrackChanged {
             path: path.to_string(),
@@ -344,9 +449,18 @@ impl Player {
         track.pending_off = 0;
         track.eof = false;
         track.base_frame = track.decoder.position_frames();
-        track.written_frames = 0;
+        track.start_at = 0;
+        track.end_at = None;
+        self.written_total = 0;
         if let Some(stream) = &self.stream {
             stream.flush();
+        }
+        // The queued track's pre-decoded audio was for after the old position.
+        if let Some(next) = self.next.as_mut() {
+            if next.restart().is_err() {
+                eprintln!("engine :: could not rewind the queued track, dropping it");
+                self.next = None;
+            }
         }
         Ok(())
     }
@@ -409,6 +523,13 @@ impl Player {
                 }
                 _ => {}
             }
+            // The queued track converts to the device format too.
+            if let Some(next_info) = self.next.as_ref().map(|n| n.info.clone()) {
+                match (self.make_converter(&next_info), self.next.as_mut()) {
+                    (Ok(c), Some(n)) => n.converter = c,
+                    _ => self.next = None,
+                }
+            }
             if let Err(e) = self.reposition(resume_at) {
                 self.fail(id, ErrorCode::DecodeFailed, e.to_string());
                 return;
@@ -424,8 +545,10 @@ impl Player {
     fn current_frame(&self) -> u64 {
         match (&self.track, &self.stream) {
             (Some(t), Some(s)) => {
-                // frames_played counts device frames; positions are in file frames.
-                let played = u128::from(s.frames_played()) * u128::from(t.info.sample_rate)
+                // frames_played counts device frames since the last flush, across
+                // both tracks; positions are in this track's file frames.
+                let into_track = s.frames_played().saturating_sub(t.start_at);
+                let played = u128::from(into_track) * u128::from(t.info.sample_rate)
                     / u128::from(s.format().sample_rate);
                 let pos = t.base_frame + played as u64;
                 t.info.total_frames.map_or(pos, |total| pos.min(total))
@@ -452,6 +575,8 @@ impl Player {
             self.fail(None, ErrorCode::DecodeFailed, e.to_string());
             return;
         }
+        self.prebuffer_next();
+        self.promote_next();
 
         if self.reached_end() {
             self.stop_and_rewind();
@@ -476,9 +601,17 @@ impl Player {
         }
     }
 
-    /// Decode into the ring until it is full or the file ends.
+    /// Keep the ring fed: the current track first, then the queued one, so the
+    /// join needs no pause.
     fn fill(&mut self) -> Result<(), DecodeError> {
-        let (Some(track), Some(stream)) = (self.track.as_mut(), self.stream.as_mut()) else {
+        let Player {
+            track,
+            next,
+            stream,
+            written_total,
+            ..
+        } = self;
+        let (Some(current), Some(stream)) = (track.as_mut(), stream.as_mut()) else {
             return Ok(());
         };
         // A flush is asked for here and carried out by the output side on its
@@ -487,49 +620,118 @@ impl Player {
         if !stream.flush_done() {
             return Ok(());
         }
-        // Frames are counted in the device's format, which is what the ring holds.
-        let channels = usize::from(stream.format().channels);
-        loop {
-            if track.pending_off < track.pending.len() {
-                let taken = stream.write(&track.pending[track.pending_off..]);
-                track.pending_off += taken;
-                track.written_frames += (taken / channels) as u64;
-                if track.pending_off < track.pending.len() {
-                    return Ok(()); // ring is full; try again next tick
-                }
-            }
-            track.pending.clear();
-            track.pending_off = 0;
-
-            if track.eof {
-                stream.finish();
+        if current.end_at.is_none() {
+            if let Feed::RingFull = feed(current, stream, written_total)? {
                 return Ok(());
             }
-            track.raw.clear();
-            let convert_failed = |e: String| DecodeError::Failed(format!("format conversion: {e}"));
-            if track.decoder.read(&mut track.raw)?.is_some() {
-                track
-                    .converter
-                    .process(&track.raw, &mut track.pending)
-                    .map_err(convert_failed)?;
-            } else {
-                track.eof = true;
-                track
-                    .converter
-                    .finish(&mut track.pending)
-                    .map_err(convert_failed)?;
+        }
+        let join = current.end_at.unwrap_or(*written_total);
+        match next.as_mut() {
+            Some(queued) if queued.end_at.is_none() => {
+                queued.start_at = join;
+                if let Feed::RingFull = feed(queued, stream, written_total)? {
+                    return Ok(());
+                }
+                stream.finish();
+            }
+            Some(_) => stream.finish(),
+            None => stream.finish(),
+        }
+        Ok(())
+    }
+
+    /// Decode the queued track ahead of time, a little per tick, while the
+    /// current one is still being written.
+    fn prebuffer_next(&mut self) {
+        let (Some(current), Some(queued), Some(stream)) = (
+            self.track.as_ref(),
+            self.next.as_mut(),
+            self.stream.as_ref(),
+        ) else {
+            return;
+        };
+        if current.end_at.is_some() || queued.eof {
+            return;
+        }
+        let format = stream.format();
+        let target = (PREBUFFER.as_secs_f64() * f64::from(format.sample_rate)) as usize
+            * usize::from(format.channels);
+        for _ in 0..PREBUFFER_PACKETS_PER_TICK {
+            if queued.pending.len() - queued.pending_off >= target || queued.eof {
+                return;
+            }
+            if let Err(e) = queued.decode_more() {
+                // The current track still plays; the queued one is dropped and the
+                // app sees `ended` instead of a hand-off.
+                eprintln!("engine :: queued track failed to decode, dropping it: {e}");
+                self.next = None;
+                return;
             }
         }
     }
 
-    /// True once the device has played everything the file contained.
+    /// When the device has played the last frame of the current track and a
+    /// queued one follows, the queued one becomes the current track.
+    fn promote_next(&mut self) {
+        let (Some(current), Some(stream)) = (self.track.as_ref(), self.stream.as_ref()) else {
+            return;
+        };
+        let Some(end) = current.end_at else { return };
+        if self.next.is_none() || !stream.flush_done() || stream.frames_played() < end {
+            return;
+        }
+        self.track = self.next.take();
+        if let Some(track) = &self.track {
+            self.emit(Event::TrackChanged {
+                path: track.path.clone(),
+            });
+        }
+        self.last_position_at = Instant::now();
+        self.emit_position();
+    }
+
+    fn set_next(&mut self, id: Option<u64>, path: Option<String>) {
+        let Some(path) = path else {
+            self.next = None;
+            self.ack(id);
+            return;
+        };
+        if self.track.is_none() || self.stream.is_none() {
+            self.fail(id, ErrorCode::BadRequest, "no track loaded");
+            return;
+        }
+        let decoder = match Decoder::open(Path::new(&path)) {
+            Ok(d) => d,
+            Err(e) => {
+                let code = match e {
+                    DecodeError::NotFound(_) => ErrorCode::FileNotFound,
+                    DecodeError::Unsupported(_) => ErrorCode::UnsupportedFormat,
+                    DecodeError::Failed(_) => ErrorCode::DecodeFailed,
+                };
+                self.fail(id, code, e.to_string());
+                return;
+            }
+        };
+        // Whatever the file's format, the stream stays as it is and the queued
+        // track is converted to it: a format change needs no reopen.
+        let converter = match self.make_converter(decoder.info()) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail(id, ErrorCode::DeviceFailed, e);
+                return;
+            }
+        };
+        self.next = Some(Loaded::new(path, decoder, converter));
+        self.ack(id);
+    }
+
+    /// True once the device has played everything, with nothing queued after it.
     fn reached_end(&self) -> bool {
         match (&self.track, &self.stream) {
             (Some(t), Some(s)) => {
-                t.eof
-                    && t.pending_off >= t.pending.len()
+                self.next.is_none()
                     && s.flush_done()
-                    && s.frames_played() >= t.written_frames
+                    && t.end_at.is_some_and(|end| s.frames_played() >= end)
             }
             _ => false,
         }

@@ -10,6 +10,7 @@ Part B plays the fixtures on the real default output device and (unless
     python tools/manual_check.py --part a         # no sound at all
     python tools/manual_check.py --no-listen      # play on the device, do not ask
     python tools/manual_check.py --part a --file "D:/Music/song.flac" --file song.m4a
+    python tools/manual_check.py --part a --transitions --file one.flac --file two.flac
     python tools/manual_check.py --engine path/to/echovault-engine
 """
 import argparse
@@ -338,6 +339,47 @@ def part_a(exe, report):
 
         check(report, "A15", "set_device null (system default) acks", set_device_null)
 
+        def gapless_null():
+            eng.drain()
+            eng.request("load", path=fixture("sine_16_44100.flac"))
+            r = eng.request("set_next", path=fixture("stereo_48000.opus"))
+            expect(r and r["event"] == "ack", f"set_next: {r}")
+            eng.request("play")
+            changed, positions, ended = [], [], 0
+            end = time.time() + 6
+            while time.time() < end and not ended:
+                ev = eng.wait(lambda e: e["event"] in ("track_changed", "position", "ended", "error"), 1.0)
+                if ev is None:
+                    continue
+                if ev["event"] == "track_changed":
+                    changed.append((len(positions), ev["path"]))
+                elif ev["event"] == "position":
+                    positions.append(ev)
+                elif ev["event"] == "ended":
+                    ended += 1
+                else:
+                    raise AssertionError(f"error event: {ev}")
+            expect(ended == 1, f"{ended} ended events")
+            expect(len(changed) == 1 and changed[0][1].endswith("stereo_48000.opus"),
+                   f"track_changed events: {changed}")
+            before = positions[:changed[0][0]]
+            after = positions[changed[0][0]:]
+            expect(before and before[-1]["position_ms"] >= 300, "hand-off came before the first track was nearly played")
+            expect(after and all(p["duration_ms"] == 506 for p in after), "positions after the join do not describe the second track")
+            return f"OK: join at {before[-1]['position_ms']} ms, then {len(after)} positions of the second track"
+
+        check(report, "A18", "gapless: set_next joins a different format, one track_changed, one ended", gapless_null)
+
+        def next_errors():
+            eng.drain()
+            eng.request("load", path=fixture("sine_16_44100.flac"))
+            r = eng.request("set_next", path=fixture("does-not-exist.flac"))
+            expect(r and r.get("code") == "file_not_found", f"got {r}")
+            r = eng.request("set_next", path=None)
+            expect(r and r["event"] == "ack", f"set_next null: {r}")
+
+        check(report, "A19", "set_next: a missing file errors, null clears the queue", next_errors)
+
         def shutdown():
             r = eng.request("shutdown")
             expect(r and r["event"] == "ack", f"shutdown: {r}")
@@ -443,6 +485,31 @@ def part_b(exe, report, listen):
 
         check(report, "B4", "set_volume is audible (0.1 then 1.0)", volume_audible)
 
+        def gapless_listen(name, what):
+            def run():
+                eng.drain()
+                start = len(eng.log)
+                eng.request("set_volume", volume=0.5)
+                eng.request("load", path=fixture(name))
+                eng.request("set_next", path=fixture(name))
+                eng.request("play")
+                ev = eng.wait(lambda e: e["event"] in ("ended", "error"), 6)
+                expect(ev and ev["event"] == "ended", f"did not end: {ev}")
+                time.sleep(0.2)
+                dry = [l for l in eng.log[start:] if "underrun" in l]
+                expect(not dry, f"the device ran dry during the join: {dry[0] if dry else ''}")
+                if not listen:
+                    return "OK: no underrun (not asked what you heard)"
+                heard = ask(f"Two {what} tones played back to back. Was it ONE steady 1-second tone, with no click, gap or change at the half-second mark?")
+                if heard == "skip":
+                    return "SKIP: skipped"
+                expect(heard == "yes", "you heard a break at the join")
+            return run
+
+        check(report, "B9", "gapless on the device: FLAC then FLAC", gapless_listen("sine_16_44100.flac", "FLAC"))
+        check(report, "B10", "gapless on the device: MP3 then MP3 (LAME trim)", gapless_listen("sine_44100.mp3", "MP3"))
+        check(report, "B11", "gapless on the device: AAC then AAC (gapless data)", gapless_listen("sine_44100_smpb.m4a", "AAC"))
+
         def switch_device():
             eng.drain()
             eng.request("load", path=fixture("sine_24_96000.flac"))
@@ -532,6 +599,53 @@ def part_c(exe, report, files, listen):
         eng.close()
 
 
+def part_transitions(exe, report, files, listen):
+    print("\nPart C2: joining your own songs (the last seconds of each into the next)")
+    eng = Engine(exe)
+    try:
+        eng.wait(lambda e: e["event"] == "ready", 5)
+        eng.request("hello", protocol_version=1)
+        eng.request("set_volume", volume=0.5)
+        for n, (a, b) in enumerate(zip(files, files[1:]), 1):
+            na, nb = pathlib.Path(a).name, pathlib.Path(b).name
+
+            def run(a=a, b=b, na=na, nb=nb):
+                eng.drain()
+                r = eng.request("load", path=str(pathlib.Path(a).resolve()))
+                expect(r and r["event"] == "ack", f"load: {r}")
+                first = None
+                eng.request("play")
+                first = eng.wait(lambda e: e["event"] == "position", 5)
+                expect(first, "no position")
+                dur = first["duration_ms"]
+                expect(dur > 8000, f"{na} is only {dur / 1000:.1f} s long, too short to test a transition")
+                eng.request("set_next", path=str(pathlib.Path(b).resolve()))
+                eng.request("seek", position_ms=dur - 5000)
+                # A seek empties the output while it keeps playing, so a brief
+                # dry moment right after it is expected. Count from once it has
+                # refilled: what matters is the join.
+                time.sleep(1.0)
+                start = len(eng.log)
+                print(f"      playing the last 5 s of {na}, then {nb} for 5 s...")
+                changed = eng.wait(lambda e: e["event"] == "track_changed", 12)
+                expect(changed, "no track_changed: the join did not happen")
+                time.sleep(5)
+                eng.request("stop")
+                dry = [l for l in eng.log[start:] if "underrun" in l]
+                expect(not dry, f"the device ran dry: {dry[0] if dry else ''}")
+                if listen:
+                    heard = ask("Was the change from one song to the next seamless, with no gap, click or jump?")
+                    if heard == "no":
+                        raise AssertionError("you heard a break at the join")
+                    if heard == "skip":
+                        return "SKIP: skipped"
+                return "OK: joined"
+
+            check(report, f"C2.{n}", f"{na} -> {nb}", run)
+    finally:
+        eng.close()
+
+
 def find_engine(given):
     if given:
         return pathlib.Path(given)
@@ -546,6 +660,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", help="path to echovault-engine (default: target/release or target/debug)")
     ap.add_argument("--part", choices=["a", "b", "all"], default="all")
+    ap.add_argument("--transitions", action="store_true",
+                    help="with two or more --file, also play the end of each song joined to the next (gapless)")
     ap.add_argument("--file", action="append", default=[], metavar="PATH",
                     help="also play this file on the device (repeatable); your own music")
     ap.add_argument("--no-listen", action="store_true", help="play on the device but do not ask what you heard")
@@ -571,6 +687,12 @@ def main():
     if args.file:
         listen = not args.no_listen and sys.stdin.isatty()
         part_c(exe, report, args.file, listen)
+
+    if args.file and args.transitions:
+        if len(args.file) < 2:
+            sys.exit("--transitions needs at least two --file")
+        listen = not args.no_listen and sys.stdin.isatty()
+        part_transitions(exe, report, args.file, listen)
 
     c = report.counts()
     summary = f"{c['PASS']} passed, {c['FAIL']} failed, {c['SKIP']} skipped"

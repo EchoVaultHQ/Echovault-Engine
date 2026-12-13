@@ -1,0 +1,37 @@
+engine: C:\Users\Ankush\Documents\Github\echovault-engine\target\debug\echovault-engine.exe
+version: echovault-engine 0.1.0-alpha.1
+system: Windows-11-10.0.26300-SP0
+
+[PASS] A1 --version prints a version -- echovault-engine 0.1.0-alpha.1
+[PASS] A2 prints ready, then acks hello -- engine 0.1.0-alpha.1
+[PASS] A3 hello with another version -> protocol_mismatch
+[PASS] A4 ping -> pong
+[PASS] A5 a malformed line -> bad_request, engine keeps going
+[PASS] A6 load a missing file -> file_not_found
+[PASS] A7 load a text file -> unsupported_format
+[PASS] A8 play with nothing loaded -> bad_request
+[PASS] A9 list_devices on --null-output -> one null device
+[PASS] A10.1 plays to ended: FLAC 16-bit 44.1 kHz mono -- duration 500 ms, 4 position events
+[PASS] A10.2 plays to ended: FLAC stereo (440 Hz left, 880 Hz right) -- duration 500 ms, 4 position events
+[PASS] A10.3 plays to ended: FLAC 24-bit 48 kHz -- duration 500 ms, 4 position events
+[PASS] A10.4 plays to ended: FLAC 24-bit 96 kHz -- duration 500 ms, 4 position events
+[PASS] A10.5 plays to ended: WAV 16-bit -- duration 500 ms, 4 position events
+[PASS] A10.6 plays to ended: WAV 24-bit 48 kHz -- duration 500 ms, 4 position events
+[PASS] A10.7 plays to ended: MP3, exact length (LAME trim) -- duration 500 ms, 4 position events
+[PASS] A10.8 plays to ended: Ogg Vorbis, exact length -- duration 500 ms, 4 position events
+[PASS] A10.9 plays to ended: AAC, trimmed from the edit list -- duration 500 ms, 4 position events
+[PASS] A10.10 plays to ended: AAC, trimmed from iTunSMPB -- duration 500 ms, 4 position events
+[PASS] A10.11 plays to ended: Opus mono (pre-skip removed) -- duration 506 ms, 4 position events
+[PASS] A10.12 plays to ended: Opus stereo -- duration 506 ms, 4 position events
+[PASS] A11 seek lands on the time, and past the end clamps
+[PASS] A12 pause stops the clock, play resumes to ended -- no events for 0.5 s while paused
+[PASS] A13 stop rewinds: play after stop starts from 0
+[PASS] A14 set_volume accepts 0.5, 0 and 1
+[PASS] A15 set_device null (system default) acks
+[PASS] A16 shutdown acks and the process exits with 0
+[PASS] A17 the engine exits when stdin closes
+[PASS] C1 plays Sai Abhyankkar - Veezha Veera (From  O.M  Operation Mole ).mp3 -- 236.1 s
+[PASS] C2 plays NEOVERS - EXTINCTIO - SLOWED   REVERBED.flac -- 106.9 s
+[PASS] C3 plays Sai Abhyankkar - Veezha Veera (From  O.M  Operation Mole ).flac -- 236.1 s
+
+31 passed, 0 failed, 0 skipped

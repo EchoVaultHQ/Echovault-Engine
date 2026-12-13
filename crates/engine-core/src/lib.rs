@@ -99,11 +99,7 @@ impl Engine {
             }
             Command::ListDevices => self.forward(id, Msg::ListDevices { id }),
             Command::SetDevice { device } => self.forward(id, Msg::SetDevice { id, device }),
-            Command::SetNext { .. } => self.emit(Event::Error {
-                id,
-                code: ErrorCode::NotImplemented,
-                message: "gapless queueing arrives in phase 2".into(),
-            }),
+            Command::SetNext { path } => self.forward(id, Msg::SetNext { id, path }),
             Command::Shutdown => {
                 self.shutdown(id);
                 return true;

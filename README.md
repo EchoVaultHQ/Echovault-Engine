@@ -60,9 +60,10 @@ short tones (half a second each) at half the engine's volume. It runs in parts:
 
 | Part | Needs | What it does |
 | --- | --- | --- |
-| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, shutdown. 28 checks, about 10 seconds |
-| **B** | speakers or headphones | Plays every fixture on the real default device, then device switching. It asks you what you heard |
+| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, shutdown. 30 checks, about 12 seconds |
+| **B** | speakers or headphones | Plays every fixture on the real default device, then gapless joins and device switching. It asks you what you heard |
 | **C** | your own music | `--file PATH`, repeatable: plays each file, jumps to the middle, asks if it sounded right |
+| **C2** | your own music | `--transitions` with two or more `--file`: plays the last 5 seconds of each song joined to the next one, and asks if the change was seamless |
 
 Useful flags: `--part a` (no sound at all), `--no-listen` (play on the device but
 do not ask questions), `--engine PATH` (test a downloaded binary instead of your
@@ -85,6 +86,18 @@ Worth including: a 24-bit or 96 kHz FLAC, an MP3, an M4A ripped by iTunes (it
 carries real gapless data), an Opus file, and a mono file. For each, the script
 plays it, jumps to the middle of the track after three seconds, and asks if it
 started cleanly and sounded right after the jump.
+
+**Gapless.** Checks B9 to B11 queue a half-second tone behind itself (FLAC, MP3, AAC).
+Half a second of 440 Hz is exactly 220 cycles, so a perfect join sounds like one
+steady one-second tone. A click, a dropout or a pitch change at the half-second
+mark is a failure. Besides asking you, the script reads the engine's log and
+fails on any `output underrun` during the join, so a gap too short to hear still
+shows up. For real music, `--transitions` is the true test; use two tracks that
+run into each other (a live album, a DJ mix, a classical work) if you have them:
+
+```bash
+python tools/manual_check.py --part a --transitions --file "D:/Music/album/01.flac" --file "D:/Music/album/02.flac"
+```
 
 ### 4. Things only a long track can show
 
@@ -131,8 +144,9 @@ find the bug.
   `converting` line with two different Hz values. In that case the resampler was
   not used on your machine; the unit tests cover it, and a device that is
   limited to 48 kHz (many USB and Bluetooth outputs) is the real test.
-- **Gapless between tracks.** Not built yet. Today each track's length is exact
-  (no priming at the start, no padding at the end), which gapless needs.
+- **Hardware buffers.** The join is exact in the engine's own clock. A device
+  with a very large buffer, or Bluetooth with its own delay, can shift when you
+  hear it, but not whether there is a gap.
 - **The app.** This tests the engine on its own. The app does not use it yet.
 
 ## Layout
