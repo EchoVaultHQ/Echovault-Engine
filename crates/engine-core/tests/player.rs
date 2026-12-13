@@ -272,6 +272,42 @@ fn the_output_receives_exactly_the_decoders_samples() {
 }
 
 #[test]
+fn opus_plays_through_with_the_right_length() {
+    let (mut h, captured) = capture_harness();
+    h.load("stereo_48000.opus");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+
+    let want = decode_file("stereo_48000.opus");
+    assert_eq!(want.len() / 2, 24_312);
+    let got = captured.lock().unwrap();
+    assert!(*got == want, "output differs from a direct decode");
+}
+
+#[test]
+fn opus_seek_straight_after_load_resumes_in_the_right_place() {
+    // A seek before anything has been decoded is the case where libopus would
+    // otherwise drop its pre-skip from the wrong packet.
+    let (mut h, captured) = capture_harness();
+    h.load("sine_48000.opus");
+    let id = h.send(Command::Seek { position_ms: 250 });
+    h.expect_ack(id);
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+
+    let want = decode_file("sine_48000.opus");
+    let from = 12_000; // 250 ms at 48 kHz, mono
+    let got = captured.lock().unwrap();
+    assert_eq!(got.len(), want.len() - from);
+    let worst = got
+        .iter()
+        .zip(&want[from..])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(worst < 0.01, "worst error {worst}");
+}
+
+#[test]
 fn after_a_seek_the_output_receives_the_rest_of_the_file() {
     let (mut h, captured) = capture_harness();
     h.load("sine_16_44100.flac");
