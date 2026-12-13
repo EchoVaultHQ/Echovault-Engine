@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 echovault-protocol.workspace = true
 echovault-output.workspace = true
-symphonia = { version = "0.6", default-features = false, features = ["flac", "wav", "mp3", "aac", "isomp4", "ogg", "vorbis", "pcm"] }
+symphonia = { version = "0.6", default-features = false, features = ["flac", "wav", "aiff", "mp3", "aac", "alac", "isomp4", "ogg", "vorbis", "pcm"] }
 rubato = "1.0.1"
 audioadapter-buffers = "2"
 symphonia-adapter-libopus = "0.3"

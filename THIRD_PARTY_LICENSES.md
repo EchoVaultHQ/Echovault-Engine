@@ -8,7 +8,7 @@ first (see `docs/PLAN.md`, "Licence rules").
 | --- | --- | --- | --- |
 | serde, serde_json | 1.x | MIT OR Apache-2.0 | Protocol (de)serialisation |
 | rtrb | 0.4 | MIT OR Apache-2.0 | Lock-free ring buffer between player and output |
-| symphonia | 0.6 | MPL-2.0 | Demux + decode: FLAC, WAV, MP3, AAC (M4A), Ogg Vorbis. Unmodified, used as a library |
+| symphonia | 0.6 | MPL-2.0 | Demux + decode: FLAC, WAV, AIFF, MP3, AAC and ALAC (M4A), Ogg Vorbis. Unmodified, used as a library |
 | rubato, audioadapter, audioadapter-buffers | 1.0 / 2.0 | MIT | Sample rate conversion (FFT resampler) |
 | symphonia-adapter-libopus | 0.3 | MIT OR Apache-2.0 | Opus decoding inside symphonia (symphonia has none of its own) |
 | opusic-sys (bundled libopus 1.x) | 0.7 | BSD-3-Clause | The libopus decoder, compiled from source into the binary with `cmake`. Not linked from the system |

@@ -55,12 +55,12 @@ committed. If the script says fixtures are missing, you are on the wrong branch.
 python tools/manual_check.py
 ```
 
-Turn your volume to something comfortable first: the script plays about twenty
+Turn your volume to something comfortable first: the script plays about thirty
 short tones (half a second each) at half the engine's volume. It runs in parts:
 
 | Part | Needs | What it does |
 | --- | --- | --- |
-| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, shutdown. 30 checks, about 12 seconds |
+| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, gapless queueing, shutdown. 35 checks, about 12 seconds |
 | **B** | speakers or headphones | Plays every fixture on the real default device, then gapless joins and device switching. It asks you what you heard |
 | **C** | your own music | `--file PATH`, repeatable: plays each file, jumps to the middle, asks if it sounded right |
 | **C2** | your own music | `--transitions` with two or more `--file`: plays the last 5 seconds of each song joined to the next one, and asks if the change was seamless |
