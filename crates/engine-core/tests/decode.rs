@@ -36,6 +36,9 @@ const FIXTURES: &[(&str, u32, u16, Option<u32>, bool)] = &[
     ("sine_24_48000.aiff", 48_000, 1, Some(24), true),
     ("sine_16_44100_alac.m4a", 44_100, 1, Some(16), true),
     ("sine_24_48000_alac.m4a", 48_000, 1, Some(24), true),
+    ("sine_16_44100.wv", 44_100, 1, Some(16), true),
+    ("sine_24_48000.wv", 48_000, 1, Some(24), true),
+    ("stereo_16_44100.wv", 44_100, 2, Some(16), true),
     ("sine_44100.ogg", 44_100, 1, None, false),
     ("sine_44100.mp3", 44_100, 1, None, false),
     ("sine_44100.m4a", 44_100, 1, None, false),
@@ -166,6 +169,9 @@ fn lossless_seek_lands_on_the_exact_frame() {
         "sine_24_48000.aiff",
         "sine_16_44100_alac.m4a",
         "sine_24_48000_alac.m4a",
+        "sine_16_44100.wv",
+        "sine_24_48000.wv",
+        "stereo_16_44100.wv",
     ] {
         let mut dec = Decoder::open(&fixture(name)).unwrap();
         let rate = dec.info().sample_rate;
@@ -528,4 +534,133 @@ fn tagging_a_file_does_not_change_its_audio() {
             "{tagged} length"
         );
     }
+}
+
+// ---- WavPack (libwavpack; symphonia has no decoder) ----------------------
+
+#[test]
+fn wavpack_decodes_to_exactly_what_the_same_flac_decodes() {
+    // The .wv files hold the very integers that are in the FLAC fixtures
+    // (examples/gen_wavpack.rs), so a correct decoder gives identical samples.
+    for (flac, wv) in [
+        ("sine_16_44100.flac", "sine_16_44100.wv"),
+        ("sine_24_48000.flac", "sine_24_48000.wv"),
+        ("stereo_16_44100.flac", "stereo_16_44100.wv"),
+    ] {
+        let (a, _) = decode_all(flac);
+        let (b, dec) = decode_all(wv);
+        assert_eq!(a.len(), b.len(), "{wv} length");
+        assert!(a == b, "{wv} differs from {flac}");
+        assert_eq!(
+            dec.info().total_frames,
+            Some(a.len() as u64 / u64::from(dec.info().channels))
+        );
+    }
+}
+
+#[test]
+fn wavpack_float_files_decode_to_the_floats_they_hold() {
+    let (flac, _) = decode_all("sine_16_44100.flac");
+    let (wv, dec) = decode_all("sine_float_44100.wv");
+    assert_eq!(dec.info().bit_depth, Some(32));
+    assert!(flac == wv, "float WavPack differs from the source");
+}
+
+#[test]
+fn a_lossy_hybrid_wavpack_plays_as_the_lossy_version() {
+    // Hybrid mode without its correction file: same length, close but not equal.
+    let (source, _) = decode_all("sine_16_44100.flac");
+    let (lossy, dec) = decode_all("sine_16_44100_hybrid.wv");
+    assert_eq!(lossy.len(), source.len());
+    assert_eq!(dec.info().total_frames, Some(22_050));
+    assert!(
+        lossy != source,
+        "a 96 kbps hybrid file should not be lossless"
+    );
+    let err = (source
+        .iter()
+        .zip(&lossy)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f32>()
+        / source.len() as f32)
+        .sqrt();
+    assert!(
+        err < 0.01 * rms(&source),
+        "error {err} against signal {}",
+        rms(&source)
+    );
+}
+
+#[test]
+fn wavpack_replaygain_tags_are_read_from_the_apev2_tag() {
+    let tags = Decoder::open(&fixture("sine_16_44100_rg.wv"))
+        .unwrap()
+        .info()
+        .replay_gain;
+    assert_eq!(tags.track_gain_db, Some(-6.5));
+    assert_eq!(tags.album_gain_db, Some(-3.0));
+    assert_eq!((tags.track_peak, tags.album_peak), (Some(0.5), Some(0.8)));
+    assert!(Decoder::open(&fixture("sine_16_44100.wv"))
+        .unwrap()
+        .info()
+        .replay_gain
+        .is_empty());
+    // Tagging does not change the audio.
+    assert!(decode_all("sine_16_44100.wv").0 == decode_all("sine_16_44100_rg.wv").0);
+}
+
+#[test]
+fn wavpack_can_be_read_again_after_the_end_and_seeks_across_blocks() {
+    // The fixtures hold 4410-frame blocks, so these seeks cross block borders.
+    let (all, _) = decode_all("sine_16_44100.wv");
+    let mut dec = Decoder::open(&fixture("sine_16_44100.wv")).unwrap();
+    let mut sink = Vec::new();
+    while dec.read(&mut sink).unwrap().is_some() {}
+    assert_eq!(dec.position_frames(), 22_050);
+    for target in [0u64, 4_409, 4_410, 4_411, 13_000, 22_049] {
+        dec.seek_frames(target).unwrap();
+        assert_eq!(dec.position_frames(), target);
+        let mut got = Vec::new();
+        while dec.read(&mut got).unwrap().is_some() {}
+        assert!(got == all[target as usize..], "seek to {target}");
+    }
+    // Seeking to the end yields nothing, and a seek back still works.
+    dec.seek_frames(22_050).unwrap();
+    let mut none = Vec::new();
+    assert!(dec.read(&mut none).unwrap().is_none() && none.is_empty());
+    dec.seek_frames(1_000).unwrap();
+    let mut again = Vec::new();
+    while dec.read(&mut again).unwrap().is_some() {}
+    assert!(again == all[1_000..]);
+}
+
+#[test]
+fn bad_wavpack_files_are_errors_not_panics() {
+    let dir = std::env::temp_dir().join("echovault-wavpack-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Not WavPack at all, but named like it.
+    let junk = dir.join("junk.wv");
+    std::fs::write(&junk, b"this is not a wavpack file, just some text").unwrap();
+    assert!(Decoder::open(&junk).is_err());
+    // WavPack, cut off half way: opens, and either errors or gives fewer frames.
+    let whole = std::fs::read(fixture("sine_16_44100.wv")).unwrap();
+    let cut = dir.join("cut.wv");
+    std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+    if let Ok(mut dec) = Decoder::open(&cut) {
+        let mut got = Vec::new();
+        while let Ok(Some(_)) = dec.read(&mut got) {}
+        assert!(got.len() < 22_050, "a truncated file cannot give all of it");
+    }
+    assert!(Decoder::open(&dir.join("missing.wv")).is_err());
+    // A WavPack file is recognised by its contents too, not only its name.
+    let renamed = dir.join("renamed.bin");
+    std::fs::write(&renamed, &whole).unwrap();
+    assert_eq!(decode_all_path(&renamed).len(), 22_050);
+}
+
+fn decode_all_path(path: &std::path::Path) -> Vec<f32> {
+    let mut dec = Decoder::open(path).unwrap();
+    let mut all = Vec::new();
+    while dec.read(&mut all).unwrap().is_some() {}
+    all
 }

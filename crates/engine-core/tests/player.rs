@@ -307,6 +307,50 @@ fn alac_and_aiff_reach_the_output_bit_for_bit() {
 }
 
 #[test]
+fn wavpack_reaches_the_output_bit_for_bit_and_matches_the_flac() {
+    for (wv, flac) in [
+        ("sine_16_44100.wv", "sine_16_44100.flac"),
+        ("sine_24_48000.wv", "sine_24_48000.flac"),
+        ("stereo_16_44100.wv", "stereo_16_44100.flac"),
+        ("sine_16_44100_rg.wv", "sine_16_44100.flac"),
+    ] {
+        let (mut h, captured) = capture_harness();
+        h.load(wv);
+        h.send(Command::Play);
+        h.until(|e| *e == Event::Ended);
+        assert!(
+            *captured.lock().unwrap() == decode_file(flac),
+            "{wv}: output differs from {flac}"
+        );
+    }
+}
+
+#[test]
+fn wavpack_joins_gaplessly_and_seeks_in_a_player() {
+    let (mut h, captured, gaps) = gap_harness();
+    h.load("sine_16_44100.wv");
+    h.set_next("sine_16_44100.wv");
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    assert!(gaps.lock().unwrap().is_empty(), "gap at the join");
+    let one = decode_file("sine_16_44100.flac");
+    assert!(*captured.lock().unwrap() == [one.clone(), one].concat());
+
+    // A seek lands on the exact frame (across the 4410-frame blocks).
+    let (mut h, captured) = capture_harness();
+    h.load("sine_16_44100.wv");
+    let id = h.send(Command::Seek { position_ms: 250 });
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+    h.send(Command::Play);
+    h.until(|e| *e == Event::Ended);
+    let want = decode_file("sine_16_44100.flac");
+    assert!(
+        *captured.lock().unwrap() == want[11_025..],
+        "seek to 250 ms"
+    );
+}
+
+#[test]
 fn opus_plays_through_with_the_right_length() {
     let (mut h, captured) = capture_harness();
     h.load("stereo_48000.opus");
@@ -1366,6 +1410,8 @@ fn every_format_applies_its_own_kind_of_tag() {
         ("sine_44100_rg.m4a", -6.5),
         // R128_TRACK_GAIN -1536 is -6 dB re -23 LUFS: -1 dB as ReplayGain.
         ("sine_48000_rg.opus", -1.0),
+        // An APEv2 tag, as WavPack files carry.
+        ("sine_16_44100_rg.wv", -6.5),
     ] {
         let plain = played_with(name, ReplayGainMode::Off, 0.0);
         let got = played_with(name, ReplayGainMode::Track, 0.0);

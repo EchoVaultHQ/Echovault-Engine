@@ -29,9 +29,14 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Install ALSA headers
+      # libclang: the WavPack bindings are generated at build time (bindgen).
+      - name: Install ALSA headers and libclang
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libclang-dev
+      - name: Point bindgen at LLVM
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release -p echovault-engine --target ${{ matrix.target }}
       - name: Stage binary
