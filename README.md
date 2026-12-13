@@ -14,6 +14,9 @@ exclusive / bit-perfect output (WASAPI, CoreAudio, ALSA).
 
 ## Try it
 
+Building needs a Rust toolchain, `cmake` and a C compiler (libopus is compiled
+from source). On Linux, also `libasound2-dev`.
+
 ```bash
 cargo build
 printf '{"id":1,"cmd":"hello","protocol_version":1}\n{"cmd":"shutdown"}\n' | cargo run -q -p echovault-engine

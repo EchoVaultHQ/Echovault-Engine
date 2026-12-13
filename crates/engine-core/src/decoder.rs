@@ -4,14 +4,34 @@
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{TimeBase, Timestamp};
+
+/// libopus carries state from packet to packet, so after a seek it has to decode
+/// some audio before the target to settle. RFC 7845 asks for at least 80 ms;
+/// on the test tone that leaves 4 to 13% error, 200 ms leaves 0.1% (-60 dB), and
+/// decoding 200 ms costs a couple of milliseconds.
+const OPUS_PREROLL_MS: u64 = 200;
+
+/// Symphonia's default codecs plus libopus, which symphonia does not decode.
+fn codecs() -> &'static CodecRegistry {
+    static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_audio_decoder::<symphonia_adapter_libopus::OpusDecoder>();
+        registry
+    })
+}
 
 #[derive(Debug)]
 pub enum DecodeError {
@@ -71,6 +91,13 @@ pub struct Decoder {
     /// all recover from a seek after that (the FLAC reader yields one packet
     /// and stops), so `seek_frames` reopens the file instead.
     read_to_end: bool,
+    /// Opus only: the encoder's pre-skip in frames. Container timestamps count
+    /// from the start of the pre-skip, so playable frame `n` sits at `n + delay`.
+    /// Zero for every other codec.
+    opus_delay: u64,
+    /// A packet has been decoded. libopus drops the pre-skip from whichever
+    /// packet it decodes first, so a seek must not be the first thing it sees.
+    primed: bool,
 }
 
 fn map_error(err: SymError) -> DecodeError {
@@ -114,7 +141,7 @@ impl Decoder {
             .and_then(|p| p.audio())
             .ok_or_else(|| DecodeError::Unsupported("no audio codec parameters".into()))?;
 
-        let decoder = symphonia::default::get_codecs()
+        let decoder = codecs()
             .make_audio_decoder(params, &AudioDecoderOptions::default())
             .map_err(|e| match e {
                 SymError::Unsupported(m) => DecodeError::Unsupported(m.to_string()),
@@ -132,11 +159,18 @@ impl Decoder {
             .ok_or_else(|| DecodeError::Failed("unknown channel layout".into()))?;
 
         let time_base = track.time_base;
+        let opus_delay = if params.codec == CODEC_ID_OPUS {
+            u64::from(track.delay.unwrap_or(0))
+        } else {
+            0
+        };
         let total_frames = track.num_frames.or_else(|| {
             let dur = track.duration?;
             let secs = time_base?.calc_duration(dur)?;
             Some((secs.as_nanos() as u128 * u128::from(sample_rate) / 1_000_000_000) as u64)
         });
+        // Symphonia's Opus length still includes the pre-skip.
+        let total_frames = total_frames.map(|t| t.saturating_sub(opus_delay));
 
         let info = TrackInfo {
             sample_rate,
@@ -159,6 +193,8 @@ impl Decoder {
             skip_until: 0,
             at_end: false,
             read_to_end: false,
+            opus_delay,
+            primed: false,
         })
     }
 
@@ -188,7 +224,24 @@ impl Decoder {
             return Ok(());
         }
         self.at_end = false;
-        let nanos = u128::from(target) * 1_000_000_000 / u128::from(rate);
+
+        // Opus: aim `OPUS_PREROLL_MS` early so libopus has settled by `target`.
+        // Near the start there is nothing to seek to, and a fresh decoder is the
+        // only one that trims the pre-skip correctly, so start over instead.
+        let mut ts_frames = target;
+        if self.opus_delay > 0 {
+            let preroll = rate * OPUS_PREROLL_MS / 1000;
+            if target <= preroll {
+                *self = Decoder::open(&self.path)?;
+                self.skip_until = target;
+                return Ok(());
+            }
+            if !self.primed {
+                self.prime()?;
+            }
+            ts_frames = target - preroll + self.opus_delay;
+        }
+        let nanos = u128::from(ts_frames) * 1_000_000_000 / u128::from(rate);
         let time = symphonia::core::units::Time::try_from_nanos_u128(nanos)
             .ok_or_else(|| DecodeError::Failed("seek position out of range".into()))?;
 
@@ -211,8 +264,28 @@ impl Decoder {
         };
         self.decoder.reset();
 
-        self.frame_pos = self.ts_to_frames(seeked.actual_ts);
+        let landed = self.ts_to_frames(seeked.actual_ts);
+        if landed < self.opus_delay {
+            // Landed inside the pre-skip, which only a fresh decoder trims.
+            *self = Decoder::open(&self.path)?;
+            self.skip_until = target;
+            return Ok(());
+        }
+        self.frame_pos = landed.saturating_sub(self.opus_delay);
         self.skip_until = target;
+        Ok(())
+    }
+
+    /// Decode one packet and throw it away, so the codec's first-packet
+    /// handling (Opus pre-skip) does not land on a packet after a seek.
+    fn prime(&mut self) -> Result<(), DecodeError> {
+        while let Some(packet) = self.format.next_packet().map_err(map_error)? {
+            if packet.track_id == self.track_id {
+                let _ = self.decoder.decode(&packet);
+                break;
+            }
+        }
+        self.primed = true;
         Ok(())
     }
 
@@ -256,6 +329,7 @@ impl Decoder {
             if packet.track_id != self.track_id {
                 continue;
             }
+            self.primed = true;
             let buf = match self.decoder.decode(&packet) {
                 Ok(b) => b,
                 Err(SymError::DecodeError(_)) => continue,

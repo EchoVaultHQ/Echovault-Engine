@@ -35,6 +35,8 @@ const FIXTURES: &[(&str, u32, u16, Option<u32>, bool)] = &[
     ("sine_44100.ogg", 44_100, 1, None, false),
     ("sine_44100.mp3", 44_100, 1, None, false),
     ("sine_44100.m4a", 44_100, 1, None, false),
+    ("sine_48000.opus", 48_000, 1, None, false),
+    ("stereo_48000.opus", 48_000, 2, None, false),
 ];
 
 #[test]
@@ -236,4 +238,92 @@ fn consecutive_seeks_without_reading_work() {
     let mut out = Vec::new();
     while dec.read(&mut out).unwrap().is_some() {}
     assert_eq!(out.len(), 11_025);
+}
+
+/// Opus is always 48 kHz. The encoder adds a 312 frame pre-skip and pads the
+/// end; the file's real length is 26 packets of 960 minus both.
+const OPUS_FRAMES: u64 = 24_312;
+
+#[test]
+fn opus_length_excludes_the_pre_skip_and_matches_what_decodes() {
+    for (name, channels) in [("sine_48000.opus", 1u64), ("stereo_48000.opus", 2)] {
+        let (samples, dec) = decode_all(name);
+        assert_eq!(
+            samples.len() as u64 / channels,
+            OPUS_FRAMES,
+            "{name} decoded"
+        );
+        assert_eq!(dec.info().total_frames, Some(OPUS_FRAMES), "{name} stated");
+        assert_eq!(dec.info().duration_ms(), Some(506), "{name} duration");
+    }
+}
+
+#[test]
+fn opus_stereo_channels_stay_in_order() {
+    let (samples, _) = decode_all("stereo_48000.opus");
+    let crossings = |ch: usize| {
+        let v: Vec<f32> = samples.iter().skip(ch).step_by(2).copied().collect();
+        v.windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count()
+    };
+    // 440 Hz and 880 Hz over 24312 frames (0.5065 s): about 446 and 892 crossings.
+    let (left, right) = (crossings(0) as i32, crossings(1) as i32);
+    assert!((left - 446).abs() < 8, "left {left}");
+    assert!((right - 892).abs() < 12, "right {right}");
+}
+
+#[test]
+fn opus_decodes_the_sine_in_the_right_place() {
+    // The pre-skip is dropped, so frame 0 is the start of the tone, not 312 late.
+    let (samples, _) = decode_all("sine_48000.opus");
+    for (i, s) in samples.iter().enumerate().take(24_000).skip(2_000) {
+        let want = sine(48_000, 440.0, i as u64);
+        assert!((s - want).abs() < 0.05, "frame {i}: {s} vs {want}");
+    }
+}
+
+/// Seek to `target`, read to the end, and compare with the same slice of an
+/// uninterrupted decode.
+fn assert_opus_seek_matches(name: &str, target: u64, dec: &mut Decoder, reference: &[f32]) {
+    let channels = usize::from(dec.info().channels);
+    dec.seek_frames(target).unwrap();
+    assert_eq!(dec.position_frames(), target, "{name} position after seek");
+    let mut got = Vec::new();
+    while dec.read(&mut got).unwrap().is_some() {}
+    let want = &reference[target as usize * channels..];
+    assert_eq!(got.len(), want.len(), "{name} @ {target}: frames left");
+    let worst = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(worst < 0.01, "{name} @ {target}: worst error {worst}");
+}
+
+#[test]
+fn opus_seek_lands_on_the_right_frame() {
+    for name in ["sine_48000.opus", "stereo_48000.opus"] {
+        let (reference, _) = decode_all(name);
+        // Mid-file, just past the pre-roll window, near the end, and the very start.
+        for target in [0, 100, 9_600, 9_601, 11_025, 20_000, 24_000] {
+            let mut dec = Decoder::open(&fixture(name)).unwrap();
+            assert_opus_seek_matches(name, target, &mut dec, &reference);
+        }
+    }
+}
+
+#[test]
+fn opus_seek_works_after_reading_and_after_reaching_the_end() {
+    let name = "stereo_48000.opus";
+    let (reference, _) = decode_all(name);
+    let mut dec = Decoder::open(&fixture(name)).unwrap();
+    let mut scratch = Vec::new();
+    for _ in 0..5 {
+        dec.read(&mut scratch).unwrap();
+    }
+    assert_opus_seek_matches(name, 12_000, &mut dec, &reference);
+    // The file has been read to the end now; seeking back must still work.
+    assert_opus_seek_matches(name, 5_000, &mut dec, &reference);
+    assert_opus_seek_matches(name, 0, &mut dec, &reference);
 }

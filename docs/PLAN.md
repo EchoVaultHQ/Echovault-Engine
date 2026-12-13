@@ -71,7 +71,7 @@ Split `engine-output` out of core in phase 1 so platform-specific code and
 | Need | Choice | Notes |
 | --- | --- | --- |
 | FLAC, WAV, MP3, AAC, ALAC (in `.m4a`), Ogg Vorbis, AIFF | `symphonia` (MPL-2.0) | Enable only the features used. Verify each format against fixtures, do not trust the feature list |
-| Opus | `opus` crate (libopus, BSD) or `symphonia-adapter-libopus` | Symphonia has no Opus decoder. Chromium plays Opus today, so this is a regression risk if skipped |
+| Opus | `symphonia-adapter-libopus` (bundled libopus, BSD-3-Clause) | Symphonia has no Opus decoder. Chromium plays Opus today, so this was a regression risk. Chosen over the pure-Rust `opus-decoder` (0.1.x, single maintainer, unproven) because libopus is the reference decoder. Costs a `cmake` and C compiler at build time; all three CI runners have both |
 | WavPack | libwavpack via FFI (BSD) | No mature pure-Rust decoder. Vendor it as a build-script dependency |
 | DSD (`.dsf`, `.dff`) | Own small parsers + DSD to PCM | Containers are simple. See phase 4 |
 | Output (shared, all OS) | `cpal` (Apache-2.0) | cpal's WASAPI backend is shared mode only |
@@ -116,6 +116,7 @@ Engine:
 - [x] `list_devices` and `set_device` (add the command, bump protocol if needed), with `default` fallback when the device disappears
 - [x] Format negotiation and conversion: when the device cannot take the file's format, open the closest one and remix channels / resample with `rubato` (`engine-core/src/convert.rs`, `engine-output/src/negotiate.rs`). Verified with restricted-device tests; the resampler has not yet run on real hardware (needs a device without the file's rate)
 - [x] Formats: FLAC, WAV, MP3, AAC/M4A (AAC), Ogg Vorbis (each verified against a fixture). Opus can slip to phase 2 but must land before the native engine becomes the default
+- [x] Opus (mono and stereo fixtures): length excludes the pre-skip, seeks decode 200 ms of pre-roll so libopus has settled at the target (80 ms, the RFC minimum, left 4 to 13% error on the test tone), and a seek before the first read or into the pre-skip is handled by the decoder rather than by libopus. Not yet covered: multichannel Opus (channel mapping family 1), and files that switch between SILK and CELT, whose pre-roll may need to be longer
 
 Engine tests:
 
@@ -144,7 +145,7 @@ formats; no regressions with the setting on `web`.
 - [ ] Gapless: `set_next` loads a second decoder and pre-decodes about 2 s. On end of track A the player thread keeps pushing frames from B with no flush and no new `open` on the sink
 - [ ] Trim encoder delay and padding: LAME/Xing header for MP3, `iTunSMPB` and edit lists for AAC/ALAC. Check what symphonia exposes (`CodecParameters::delay` / `padding`) and fill gaps ourselves
 - [ ] Format change between tracks (rate or channel count): shared mode reconfigures or resamples (document the unavoidable micro-gap if the device must reopen)
-- [ ] Formats: ALAC, AIFF, Opus, WavPack
+- [ ] Formats: ALAC, AIFF, WavPack
 - [ ] DSP chain in the engine, ported from the app: 10-band peaking EQ (same band centres and presets as `src/frontend/utils`), master gain, in `f64` internally
 - [ ] ReplayGain: read `REPLAYGAIN_TRACK_GAIN/ALBUM_GAIN/PEAK` tags, apply with clipping protection; `set_replaygain { mode: off | track | album, preamp_db }`
 - [ ] EBU R128 loudness scan (`ebur128` crate, MIT) as an on-demand command the scanner can call to fill missing ReplayGain
@@ -216,7 +217,7 @@ Keep `RUSTFLAGS=-D warnings` and clippy clean from the start.
 ## 9. Risks and open questions
 
 - **cpal does not do WASAPI exclusive.** Phase 3 therefore writes its own Windows and macOS sinks. Budget for it; do not assume cpal will grow the feature.
-- **Opus and WavPack need C libraries.** That affects the cross-compile matrix and licence file. Decide between FFI and waiting for pure-Rust options at the start of phase 2.
+- **WavPack needs a C library.** Opus is decided (bundled libopus through `cmake`, see the formats table); WavPack can follow the same route. Release builds are native per OS, so there is no cross-compile matrix yet. Add one and revisit if that changes.
 - **Gapless across sample-rate changes** cannot be fully gapless on exclusive devices. Document it instead of promising it.
 - **Crash safety for CoreAudio hog mode and rate changes.** Needs a restore-on-next-launch path.
 - **Process boundary latency.** Control latency over a pipe is fine (a few ms). Audio never crosses it. If the UI needs live visualisation, send decimated data at about 30 Hz, never raw frames.

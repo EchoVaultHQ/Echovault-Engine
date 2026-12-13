@@ -7,7 +7,7 @@ version = "0.1.0-alpha.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/EchoVaultHQ/echovault-engine"
-rust-version = "1.78"
+rust-version = "1.89"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -42,6 +42,28 @@ def write_aac(name, rate, freqs):
             container.mux(packet)
 
 
+def write_opus(name, freqs):
+    import av
+
+    rate = 48000
+    data = sine(rate, freqs)
+    layout = "stereo" if len(freqs) > 1 else "mono"
+    arr = data.T if len(freqs) > 1 else data.reshape(1, -1)
+    # packed s16 wants interleaved samples in one row
+    pcm = (arr * 32767).astype(np.int16)
+    if len(freqs) > 1:
+        pcm = pcm.T.reshape(1, -1)
+    with av.open(str(OUT / name), "w", format="ogg") as container:
+        stream = container.add_stream("libopus", rate=rate)
+        stream.layout = layout
+        frame = av.AudioFrame.from_ndarray(pcm, format="s16", layout=layout)
+        frame.sample_rate = rate
+        for packet in stream.encode(frame):
+            container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     write_sf("sine_16_44100.flac", 44100, [440], "FLAC", "PCM_16")
@@ -53,6 +75,8 @@ def main():
     write_sf("sine_44100.ogg", 44100, [440], "OGG", "VORBIS")
     write_sf("sine_44100.mp3", 44100, [440], "MP3", "MPEG_LAYER_III")
     write_aac("sine_44100.m4a", 44100, [440])
+    write_opus("sine_48000.opus", [440])
+    write_opus("stereo_48000.opus", [440, 880])
 
 
 if __name__ == "__main__":
