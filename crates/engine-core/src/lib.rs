@@ -6,6 +6,7 @@
 
 pub mod convert;
 pub mod decoder;
+pub mod dsp;
 pub mod mp4_gapless;
 mod player;
 
@@ -95,6 +96,18 @@ impl Engine {
                         code: ErrorCode::BadRequest,
                         message: "volume must be a finite number".into(),
                     });
+                }
+            }
+            Command::SetEq { gains_db } => {
+                match <[f32; dsp::EQ_BAND_COUNT]>::try_from(gains_db.as_slice()) {
+                    Ok(gains) if gains.iter().all(|g| g.is_finite()) => {
+                        self.forward(id, Msg::SetEq { id, gains });
+                    }
+                    _ => self.emit(Event::Error {
+                        id,
+                        code: ErrorCode::BadRequest,
+                        message: format!("gains_db must be {} finite numbers", dsp::EQ_BAND_COUNT),
+                    }),
                 }
             }
             Command::ListDevices => self.forward(id, Msg::ListDevices { id }),

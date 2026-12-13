@@ -385,6 +385,24 @@ def part_a(exe, report):
 
         check(report, "A19", "set_next: a missing file errors, null clears the queue", next_errors)
 
+        def eq_protocol():
+            eng.drain()
+            for bad in ([], [0] * 9, [0] * 11):
+                r = eng.request("set_eq", gains_db=bad)
+                expect(r and r.get("code") == "bad_request", f"{len(bad)} gains: {r}")
+            r = eng.request("set_eq", gains_db=[0] * 10)
+            expect(r and r["event"] == "ack", f"flat: {r}")
+            r = eng.request("set_eq", gains_db=[6, 5, 4, 2, 0, 0, 0, 0, 0, 0])
+            expect(r and r["event"] == "ack", f"bass preset: {r}")
+            eng.request("load", path=fixture("stereo_48000.opus"))
+            eng.request("play")
+            ev = eng.wait(lambda e: e["event"] in ("ended", "error"), 6)
+            expect(ev and ev["event"] == "ended", f"did not play to the end with the EQ on: {ev}")
+            eng.request("set_eq", gains_db=[0] * 10)
+            return "OK: 3 bad requests refused, EQ set, a track played through it"
+
+        check(report, "A20", "set_eq: needs ten gains, plays with the EQ on", eq_protocol)
+
         def shutdown():
             r = eng.request("shutdown")
             expect(r and r["event"] == "ack", f"shutdown: {r}")
@@ -489,6 +507,22 @@ def part_b(exe, report, listen):
             expect(heard == "yes", "no")
 
         check(report, "B4", "set_volume is audible (0.1 then 1.0)", volume_audible)
+
+        def eq_audible():
+            if not listen:
+                return "SKIP: needs listening"
+            eng.request("set_volume", volume=0.25)
+            for gains in ([0] * 10, [0, 0, 0, 0, 12, 0, 0, 0, 0, 0]):
+                eng.request("set_eq", gains_db=gains)
+                play_through(eng, "sine_16_44100.wav")
+            eng.request("set_eq", gains_db=[0] * 10)
+            eng.request("set_volume", volume=0.5)
+            heard = ask("The second tone was clearly louder than the first (the EQ lifts 500 Hz by 12 dB). Right?")
+            if heard == "skip":
+                return "SKIP: skipped"
+            expect(heard == "yes", "the EQ made no audible difference")
+
+        check(report, "B12", "the equaliser is audible (flat, then +12 dB at 500 Hz)", eq_audible)
 
         def gapless_listen(name, what):
             def run():

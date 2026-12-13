@@ -20,6 +20,7 @@ use echovault_protocol::{DeviceInfo, ErrorCode, Event};
 
 use crate::convert::Converter;
 use crate::decoder::{DecodeError, Decoder, TrackInfo};
+use crate::dsp::{self, Equalizer};
 
 pub type SinkFactory = Box<dyn FnOnce() -> Box<dyn AudioSink> + Send>;
 
@@ -49,6 +50,10 @@ pub enum Msg {
     SetVolume {
         id: Option<u64>,
         volume: f32,
+    },
+    SetEq {
+        id: Option<u64>,
+        gains: [f32; dsp::EQ_BAND_COUNT],
     },
     ListDevices {
         id: Option<u64>,
@@ -87,6 +92,11 @@ struct Loaded {
     /// Converted samples (device format) not yet accepted by the ring, from `pending_off`.
     pending: Vec<f32>,
     pending_off: usize,
+    /// How much of `pending` the equaliser has already been through (from the
+    /// start). It runs when audio is handed to the ring, not when it is
+    /// decoded, so a queued track decoded seconds early is still filtered
+    /// with the gains of the moment it plays.
+    dsp_off: usize,
     /// The decoder has no more packets.
     eof: bool,
     /// File frame that plays when the device has played `start_at` frames (the last seek).
@@ -111,6 +121,7 @@ impl Loaded {
             raw: Vec::new(),
             pending: Vec::new(),
             pending_off: 0,
+            dsp_off: 0,
             eof: false,
             base_frame: 0,
             start_at: 0,
@@ -125,6 +136,7 @@ impl Loaded {
         self.converter.reset();
         self.pending.clear();
         self.pending_off = 0;
+        self.dsp_off = 0;
         self.eof = false;
         self.base_frame = 0;
         self.start_at = 0;
@@ -161,11 +173,16 @@ enum Feed {
 fn feed(
     track: &mut Loaded,
     stream: &mut OutputStream,
+    eq: &mut Equalizer,
     written_total: &mut u64,
 ) -> Result<Feed, DecodeError> {
     // Frames are counted in the device's format, which is what the ring holds.
     let channels = usize::from(stream.format().channels);
     loop {
+        if track.dsp_off < track.pending.len() {
+            eq.process(&mut track.pending[track.dsp_off..]);
+            track.dsp_off = track.pending.len();
+        }
         if track.pending_off < track.pending.len() {
             let taken = stream.write(&track.pending[track.pending_off..]);
             track.pending_off += taken;
@@ -176,6 +193,7 @@ fn feed(
         }
         track.pending.clear();
         track.pending_off = 0;
+        track.dsp_off = 0;
 
         if track.eof {
             track.end_at = Some(*written_total);
@@ -197,6 +215,8 @@ struct Player {
     next: Option<Loaded>,
     /// Device frames written since the last flush, across both tracks.
     written_total: u64,
+    /// The graphic equaliser, for the stream's format. Its gains outlive streams.
+    eq: Equalizer,
     state: State,
     volume: f32,
     events: Sender<Event>,
@@ -218,6 +238,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
         track: None,
         next: None,
         written_total: 0,
+        eq: Equalizer::new(44_100, 2),
         state: State::Stopped,
         volume: 0.5,
         events,
@@ -292,6 +313,10 @@ impl Player {
                 }
                 self.ack(id);
             }
+            Msg::SetEq { id, gains } => {
+                self.eq.set_gains_db(&gains);
+                self.ack(id);
+            }
             Msg::ListDevices { id } => match self.sink.devices() {
                 Ok(devices) => self.emit(Event::Devices {
                     devices: devices
@@ -337,6 +362,10 @@ impl Player {
             Err(e) => return Err(e),
         };
         stream.set_gain(volume_to_gain(self.volume));
+        let device_format = stream.format();
+        self.eq = self
+            .eq
+            .for_format(device_format.sample_rate, device_format.channels);
         if stream.format() != format {
             eprintln!(
                 "engine :: device runs {} Hz x{}, file is {} Hz x{}: converting",
@@ -394,6 +423,7 @@ impl Player {
         let reusable = self.stream.is_some() && self.stream_request == Some(format);
         self.written_total = 0;
         if reusable {
+            self.eq.reset();
             if let Some(stream) = &self.stream {
                 stream.flush();
             }
@@ -447,11 +477,14 @@ impl Player {
         track.converter.reset();
         track.pending.clear();
         track.pending_off = 0;
+        track.dsp_off = 0;
         track.eof = false;
         track.base_frame = track.decoder.position_frames();
         track.start_at = 0;
         track.end_at = None;
         self.written_total = 0;
+        // What the filters remember belongs to audio that no longer plays.
+        self.eq.reset();
         if let Some(stream) = &self.stream {
             stream.flush();
         }
@@ -609,6 +642,7 @@ impl Player {
             next,
             stream,
             written_total,
+            eq,
             ..
         } = self;
         let (Some(current), Some(stream)) = (track.as_mut(), stream.as_mut()) else {
@@ -621,7 +655,7 @@ impl Player {
             return Ok(());
         }
         if current.end_at.is_none() {
-            if let Feed::RingFull = feed(current, stream, written_total)? {
+            if let Feed::RingFull = feed(current, stream, eq, written_total)? {
                 return Ok(());
             }
         }
@@ -629,7 +663,7 @@ impl Player {
         match next.as_mut() {
             Some(queued) if queued.end_at.is_none() => {
                 queued.start_at = join;
-                if let Feed::RingFull = feed(queued, stream, written_total)? {
+                if let Feed::RingFull = feed(queued, stream, eq, written_total)? {
                     return Ok(());
                 }
                 stream.finish();
