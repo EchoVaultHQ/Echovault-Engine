@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""Drive a built echovault-engine through every check in the README's
+"Manual testing" section and print a report to paste back.
+
+Standard library only. Part A uses --null-output and needs no sound card.
+Part B plays the fixtures on the real default output device and (unless
+--no-listen) asks you whether you heard each one.
+
+    python tools/manual_check.py                  # parts A and B, asks you to listen
+    python tools/manual_check.py --part a         # no sound at all
+    python tools/manual_check.py --no-listen      # play on the device, do not ask
+    python tools/manual_check.py --part a --file "D:/Music/song.flac" --file song.m4a
+    python tools/manual_check.py --engine path/to/echovault-engine
+"""
+import argparse
+import json
+import os
+import pathlib
+import platform
+import queue
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FIXTURES = ROOT / "crates/engine-core/tests/fixtures"
+EXE = "echovault-engine.exe" if os.name == "nt" else "echovault-engine"
+
+# file -> (duration in ms the engine should report, what it exercises)
+PLAYABLE = {
+    "sine_16_44100.flac": (500, "FLAC 16-bit 44.1 kHz mono"),
+    "stereo_16_44100.flac": (500, "FLAC stereo (440 Hz left, 880 Hz right)"),
+    "sine_24_48000.flac": (500, "FLAC 24-bit 48 kHz"),
+    "sine_24_96000.flac": (500, "FLAC 24-bit 96 kHz"),
+    "sine_16_44100.wav": (500, "WAV 16-bit"),
+    "sine_24_48000.wav": (500, "WAV 24-bit 48 kHz"),
+    "sine_44100.mp3": (500, "MP3, exact length (LAME trim)"),
+    "sine_44100.ogg": (500, "Ogg Vorbis, exact length"),
+    "sine_44100_elst.m4a": (500, "AAC, trimmed from the edit list"),
+    "sine_44100_smpb.m4a": (500, "AAC, trimmed from iTunSMPB"),
+    "sine_48000.opus": (506, "Opus mono (pre-skip removed)"),
+    "stereo_48000.opus": (506, "Opus stereo"),
+}
+
+
+class Engine:
+    """The engine process plus a thread that collects what it prints."""
+
+    def __init__(self, exe, *flags):
+        self.proc = subprocess.Popen(
+            [str(exe), *flags],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        self.events = queue.Queue()
+        self.seen = []  # every event, in order
+        self.log = []  # stderr lines
+        self.next_id = 1
+        threading.Thread(target=self._read_out, daemon=True).start()
+        threading.Thread(target=self._read_err, daemon=True).start()
+
+    def _read_out(self):
+        for line in self.proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                ev = {"event": "NOT_JSON", "line": line}
+            self.seen.append(ev)
+            self.events.put(ev)
+
+    def _read_err(self):
+        for line in self.proc.stderr:
+            self.log.append(line.rstrip())
+
+    def raw(self, text):
+        self.proc.stdin.write(text + "\n")
+        self.proc.stdin.flush()
+
+    def send(self, cmd, **fields):
+        i = self.next_id
+        self.next_id += 1
+        self.raw(json.dumps({"id": i, "cmd": cmd, **fields}))
+        return i
+
+    def wait(self, pred, timeout=5.0):
+        """The next event matching `pred`, or None on timeout."""
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return None
+            try:
+                ev = self.events.get(timeout=left)
+            except queue.Empty:
+                return None
+            if pred(ev):
+                return ev
+
+    def reply(self, i, timeout=5.0):
+        """The ack or error carrying id `i`."""
+        return self.wait(lambda e: e.get("id") == i and e["event"] in ("ack", "error"), timeout)
+
+    def drain(self):
+        while True:
+            try:
+                self.events.get_nowait()
+            except queue.Empty:
+                return
+
+    def request(self, cmd, **fields):
+        return self.reply(self.send(cmd, **fields))
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+class Report:
+    def __init__(self):
+        self.rows = []
+
+    def add(self, ident, name, status, detail=""):
+        self.rows.append((ident, name, status, detail))
+        mark = {"PASS": "PASS", "FAIL": "FAIL", "SKIP": "skip"}[status]
+        print(f"  [{mark}] {ident:<5} {name}" + (f"  -- {detail}" if detail else ""))
+        sys.stdout.flush()
+
+    def counts(self):
+        out = {"PASS": 0, "FAIL": 0, "SKIP": 0}
+        for _, _, s, _ in self.rows:
+            out[s] += 1
+        return out
+
+
+def check(report, ident, name, fn):
+    try:
+        result = fn()
+    except Exception as e:  # a crashing check is a failed check, not a crashed run
+        report.add(ident, name, "FAIL", f"{type(e).__name__}: {e}")
+        return
+    if result is None or result is True:
+        report.add(ident, name, "PASS")
+    elif isinstance(result, str) and result.startswith("SKIP:"):
+        report.add(ident, name, "SKIP", result[5:].strip())
+    elif isinstance(result, str) and result.startswith("OK:"):
+        report.add(ident, name, "PASS", result[3:].strip())
+    else:
+        report.add(ident, name, "FAIL", str(result))
+
+
+def expect(cond, message):
+    if not cond:
+        raise AssertionError(message)
+
+
+def fixture(name):
+    return str(FIXTURES / name)
+
+
+def play_through(eng, name, timeout=8.0):
+    """Load and play `name`; return (positions, ended_event, error_event)."""
+    eng.drain()
+    r = eng.request("load", path=fixture(name))
+    expect(r and r["event"] == "ack", f"load: {r}")
+    expect(eng.wait(lambda e: e["event"] == "track_changed", 3), "no track_changed")
+    r = eng.request("play")
+    expect(r and r["event"] == "ack", f"play: {r}")
+    positions = []
+    end = time.time() + timeout
+    while time.time() < end:
+        ev = eng.wait(lambda e: e["event"] in ("position", "ended", "error"), 1.0)
+        if ev is None:
+            continue
+        if ev["event"] == "position":
+            positions.append(ev)
+        else:
+            return positions, ev
+    return positions, None
+
+
+# --------------------------------------------------------------------------
+# Part A: --null-output, no sound
+# --------------------------------------------------------------------------
+
+
+def part_a(exe, report):
+    print("\nPart A: protocol and decoding, no sound (--null-output)")
+
+    def version_flag():
+        out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=10).stdout
+        expect(out.strip(), "no output from --version")
+        return f"OK: {out.strip()}"
+
+    check(report, "A1", "--version prints a version", version_flag)
+
+    eng = Engine(exe, "--null-output")
+    try:
+
+        def ready_and_hello():
+            ready = eng.wait(lambda e: e["event"] == "ready", 5)
+            expect(ready, "no ready line")
+            expect(ready.get("protocol_version") == 1, f"protocol {ready.get('protocol_version')}")
+            r = eng.request("hello", protocol_version=1)
+            expect(r and r["event"] == "ack", f"hello: {r}")
+            return f"OK: engine {ready.get('engine_version')}"
+
+        check(report, "A2", "prints ready, then acks hello", ready_and_hello)
+
+        def mismatch():
+            r = eng.request("hello", protocol_version=999)
+            expect(r and r["event"] == "error" and r.get("code") == "protocol_mismatch", f"got {r}")
+
+        check(report, "A3", "hello with another version -> protocol_mismatch", mismatch)
+
+        def ping():
+            eng.send("ping")
+            expect(eng.wait(lambda e: e["event"] == "pong", 3), "no pong")
+
+        check(report, "A4", "ping -> pong", ping)
+
+        def bad_line():
+            eng.raw("this is not json")
+            ev = eng.wait(lambda e: e["event"] == "error", 3)
+            expect(ev and ev.get("code") == "bad_request" and ev.get("id") is None, f"got {ev}")
+            eng.send("ping")
+            expect(eng.wait(lambda e: e["event"] == "pong", 3), "engine stopped answering after a bad line")
+
+        check(report, "A5", "a malformed line -> bad_request, engine keeps going", bad_line)
+
+        def missing():
+            r = eng.request("load", path=fixture("does-not-exist.flac"))
+            expect(r and r.get("code") == "file_not_found", f"got {r}")
+
+        check(report, "A6", "load a missing file -> file_not_found", missing)
+
+        def not_audio():
+            r = eng.request("load", path=str(ROOT / "Cargo.toml"))
+            expect(r and r.get("code") == "unsupported_format", f"got {r}")
+
+        check(report, "A7", "load a text file -> unsupported_format", not_audio)
+
+        def nothing_loaded():
+            r = eng.request("play")
+            expect(r and r.get("code") == "bad_request", f"got {r}")
+
+        check(report, "A8", "play with nothing loaded -> bad_request", nothing_loaded)
+
+        def devices_null():
+            eng.send("list_devices")
+            ev = eng.wait(lambda e: e["event"] == "devices", 3)
+            expect(ev and len(ev["devices"]) == 1 and ev["devices"][0]["id"] == "null", f"got {ev}")
+
+        check(report, "A9", "list_devices on --null-output -> one null device", devices_null)
+
+        for i, (name, (want_ms, what)) in enumerate(PLAYABLE.items(), 1):
+
+            def run(name=name, want_ms=want_ms):
+                positions, end = play_through(eng, name)
+                expect(end and end["event"] == "ended", f"ended not reached (last event {end})")
+                expect(positions, "no position events")
+                dur = positions[-1]["duration_ms"]
+                expect(abs(dur - want_ms) <= 2, f"duration_ms {dur}, expected about {want_ms}")
+                return f"OK: duration {dur} ms, {len(positions)} position events"
+
+            check(report, f"A10.{i}", f"plays to ended: {what}", run)
+
+        def seek():
+            eng.drain()
+            eng.request("load", path=fixture("sine_16_44100.flac"))
+            r = eng.request("seek", position_ms=250)
+            expect(r and r["event"] == "ack", f"seek: {r}")
+            pos = eng.wait(lambda e: e["event"] == "position", 3)
+            expect(pos and abs(pos["position_ms"] - 250) <= 3, f"position after seek {pos}")
+            r = eng.request("seek", position_ms=999999)
+            expect(r and r["event"] == "ack", f"seek past the end: {r}")
+            pos = eng.wait(lambda e: e["event"] == "position", 3)
+            expect(pos and pos["position_ms"] <= pos["duration_ms"], f"not clamped: {pos}")
+
+        check(report, "A11", "seek lands on the time, and past the end clamps", seek)
+
+        def pause_resume():
+            eng.drain()
+            eng.request("load", path=fixture("sine_24_96000.flac"))
+            eng.request("play")
+            first = eng.wait(lambda e: e["event"] == "position", 3)
+            expect(first, "no position while playing")
+            r = eng.request("pause")
+            expect(r and r["event"] == "ack", f"pause: {r}")
+            time.sleep(0.3)  # let anything already in flight arrive
+            eng.drain()
+            time.sleep(0.5)
+            expect(eng.events.empty(), "position events kept arriving while paused")
+            eng.request("play")
+            expect(eng.wait(lambda e: e["event"] == "ended", 4), "did not finish after resuming")
+            return "OK: no events for 0.5 s while paused"
+
+        check(report, "A12", "pause stops the clock, play resumes to ended", pause_resume)
+
+        def stop_rewinds():
+            eng.drain()
+            eng.request("load", path=fixture("sine_24_96000.flac"))
+            eng.request("play")
+            eng.wait(lambda e: e["event"] == "position", 3)
+            r = eng.request("stop")
+            expect(r and r["event"] == "ack", f"stop: {r}")
+            eng.drain()
+            eng.request("play")
+            pos = eng.wait(lambda e: e["event"] == "position", 3)
+            expect(pos and pos["position_ms"] < 200, f"play after stop started at {pos}")
+            expect(eng.wait(lambda e: e["event"] == "ended", 4), "no ended")
+
+        check(report, "A13", "stop rewinds: play after stop starts from 0", stop_rewinds)
+
+        def volume():
+            for v in (0.5, 0.0, 1.0):
+                r = eng.request("set_volume", volume=v)
+                expect(r and r["event"] == "ack", f"set_volume {v}: {r}")
+
+        check(report, "A14", "set_volume accepts 0.5, 0 and 1", volume)
+
+        def set_device_null():
+            r = eng.request("set_device", device=None)
+            expect(r and r["event"] == "ack", f"got {r}")
+
+        check(report, "A15", "set_device null (system default) acks", set_device_null)
+
+        def shutdown():
+            r = eng.request("shutdown")
+            expect(r and r["event"] == "ack", f"shutdown: {r}")
+            eng.proc.wait(timeout=3)
+            expect(eng.proc.returncode == 0, f"exit code {eng.proc.returncode}")
+
+        check(report, "A16", "shutdown acks and the process exits with 0", shutdown)
+    finally:
+        eng.close()
+
+    def stdin_close():
+        e2 = Engine(exe, "--null-output")
+        e2.wait(lambda e: e["event"] == "ready", 5)
+        e2.proc.stdin.close()
+        try:
+            e2.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            e2.proc.kill()
+            raise AssertionError("did not exit when stdin closed")
+
+    check(report, "A17", "the engine exits when stdin closes", stdin_close)
+
+
+# --------------------------------------------------------------------------
+# Part B: the real output device
+# --------------------------------------------------------------------------
+
+
+def ask(prompt):
+    try:
+        answer = input(f"      {prompt} [Enter = yes, n = no, s = skip] ").strip().lower()
+    except EOFError:
+        return "skip"
+    return {"": "yes", "y": "yes", "n": "no", "s": "skip"}.get(answer, "skip")
+
+
+def part_b(exe, report, listen):
+    print("\nPart B: the real output device (you will hear short tones)")
+    eng = Engine(exe)
+    devices = []
+    try:
+        eng.wait(lambda e: e["event"] == "ready", 5)
+        eng.request("hello", protocol_version=1)
+
+        def list_dev():
+            eng.send("list_devices")
+            ev = eng.wait(lambda e: e["event"] == "devices", 5)
+            expect(ev, "no devices event")
+            devices.extend(ev["devices"])
+            expect(devices, "no output devices found")
+            defaults = [d for d in devices if d["is_default"]]
+            expect(len(defaults) == 1, f"{len(defaults)} default devices")
+            return "OK: " + "; ".join(
+                f"{d['name']}{' (default)' if d['is_default'] else ''}" for d in devices
+            )
+
+        check(report, "B1", "lists the output devices, one marked default", list_dev)
+        if not devices:
+            return
+
+        eng.request("set_volume", volume=0.5)
+        for i, (name, (want_ms, what)) in enumerate(PLAYABLE.items(), 1):
+
+            def run(name=name, what=what):
+                start = len(eng.log)
+                positions, end = play_through(eng, name)
+                expect(end and end["event"] == "ended", f"ended not reached (last event {end})")
+                note = [l for l in eng.log[start:] if "converting" in l]
+                text = f"OK: {note[0].split(':: ', 1)[-1]}" if note else "OK: played as is"
+                if listen:
+                    heard = ask(f"Did you hear a clean ~0.5 s tone ({what})?")
+                    if heard == "no":
+                        raise AssertionError("you did not hear a clean tone")
+                    if heard == "skip":
+                        return f"SKIP: not asked or skipped ({text[3:]})"
+                return text
+
+            check(report, f"B2.{i}", f"on the device: {what}", run)
+
+        def stereo_sides():
+            if not listen:
+                return "SKIP: needs listening"
+            eng.request("set_volume", volume=0.5)
+            play_through(eng, "stereo_16_44100.flac")
+            heard = ask("In the stereo file the RIGHT channel is an octave higher than the LEFT. Could you hear two different pitches?")
+            if heard == "skip":
+                return "SKIP: skipped"
+            expect(heard == "yes", "no")
+
+        check(report, "B3", "stereo channels are not swapped or merged", stereo_sides)
+
+        def volume_audible():
+            if not listen:
+                return "SKIP: needs listening"
+            for v in (0.1, 1.0):
+                eng.request("set_volume", volume=v)
+                play_through(eng, "sine_16_44100.wav")
+            heard = ask("The first tone was very quiet and the second much louder. Right?")
+            eng.request("set_volume", volume=0.5)
+            if heard == "skip":
+                return "SKIP: skipped"
+            expect(heard == "yes", "no")
+
+        check(report, "B4", "set_volume is audible (0.1 then 1.0)", volume_audible)
+
+        def switch_device():
+            eng.drain()
+            eng.request("load", path=fixture("sine_24_96000.flac"))
+            eng.request("play")
+            before = eng.wait(lambda e: e["event"] == "position", 3)
+            expect(before, "no position")
+            r = eng.request("set_device", device=None)
+            expect(r and r["event"] == "ack", f"set_device: {r}")
+            after = eng.wait(lambda e: e["event"] in ("position", "ended"), 3)
+            expect(after, "nothing after switching device")
+            expect(after["event"] == "ended" or after["position_ms"] >= before["position_ms"] - 50,
+                   f"position went backwards: {before['position_ms']} -> {after}")
+            eng.wait(lambda e: e["event"] == "ended", 4)
+
+        check(report, "B5", "set_device while playing keeps going from the same place", switch_device)
+
+        def bad_device():
+            eng.drain()
+            r = eng.request("set_device", device="no-such-device")
+            expect(r and r["event"] == "error" and r.get("code") == "device_failed", f"got {r}")
+
+        check(report, "B6", "set_device with an unknown id -> device_failed", bad_device)
+
+        def after_error():
+            positions, end = play_through(eng, "sine_16_44100.flac")
+            expect(end and end["event"] == "ended", f"got {end}")
+
+        check(report, "B7", "still plays after the failed set_device", after_error)
+
+        def switch_each():
+            if len(devices) < 2:
+                return "SKIP: only one output device on this machine"
+            for d in devices:
+                r = eng.request("set_device", device=d["id"])
+                expect(r and r["event"] == "ack", f"{d['name']}: {r}")
+                positions, end = play_through(eng, "sine_16_44100.wav")
+                expect(end and end["event"] == "ended", f"{d['name']}: {end}")
+            eng.request("set_device", device=None)
+            return f"OK: played on {len(devices)} devices"
+
+        check(report, "B8", "plays on every listed device", switch_each)
+    finally:
+        eng.close()
+
+
+# --------------------------------------------------------------------------
+
+
+def part_c(exe, report, files, listen):
+    print("\nPart C: your own files on the real device")
+    eng = Engine(exe)
+    try:
+        eng.wait(lambda e: e["event"] == "ready", 5)
+        eng.request("hello", protocol_version=1)
+        eng.request("set_volume", volume=0.5)
+        for n, path in enumerate(files, 1):
+            name = pathlib.Path(path).name
+
+            def run(path=path, name=name):
+                start = len(eng.log)
+                eng.drain()
+                r = eng.request("load", path=str(pathlib.Path(path).resolve()))
+                expect(r and r["event"] == "ack", f"load: {r}")
+                expect(eng.wait(lambda e: e["event"] == "track_changed", 5), "no track_changed")
+                eng.request("play")
+                first = eng.wait(lambda e: e["event"] == "position", 5)
+                expect(first, "no position events")
+                dur = first["duration_ms"]
+                print(f"      playing {name} ({dur / 1000:.1f} s); jumping to the middle after 3 s...")
+                time.sleep(3)
+                if dur > 12000:
+                    eng.request("seek", position_ms=dur // 2)
+                    time.sleep(3)
+                eng.request("stop")
+                notes = [l.split(":: ", 1)[-1] for l in eng.log[start:] if "converting" in l]
+                text = f"{dur / 1000:.1f} s" + (f"; {notes[0]}" if notes else "")
+                if listen:
+                    heard = ask(f"Did {name} start cleanly, with no click, and sound right after the jump?")
+                    if heard == "no":
+                        raise AssertionError(f"you reported a problem ({text})")
+                    if heard == "skip":
+                        return f"SKIP: skipped ({text})"
+                return f"OK: {text}"
+
+            check(report, f"C{n}", f"plays {name}", run)
+    finally:
+        eng.close()
+
+
+def find_engine(given):
+    if given:
+        return pathlib.Path(given)
+    for profile in ("release", "debug"):
+        p = ROOT / "target" / profile / EXE
+        if p.exists():
+            return p
+    sys.exit("No built engine found. Run `cargo build -p echovault-engine` first, or pass --engine.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--engine", help="path to echovault-engine (default: target/release or target/debug)")
+    ap.add_argument("--part", choices=["a", "b", "all"], default="all")
+    ap.add_argument("--file", action="append", default=[], metavar="PATH",
+                    help="also play this file on the device (repeatable); your own music")
+    ap.add_argument("--no-listen", action="store_true", help="play on the device but do not ask what you heard")
+    ap.add_argument("--report", default="manual-check-report.txt", help="where to write the report")
+    args = ap.parse_args()
+
+    exe = find_engine(args.engine)
+    missing = [n for n in PLAYABLE if not (FIXTURES / n).exists()]
+    if missing:
+        sys.exit(f"Missing fixtures (wrong branch?): {', '.join(missing)}")
+
+    version = subprocess.run([str(exe), "--version"], capture_output=True, text=True).stdout.strip()
+    print(f"engine   : {exe}")
+    print(f"version  : {version}")
+    print(f"system   : {platform.platform()}")
+
+    report = Report()
+    if args.part in ("a", "all"):
+        part_a(exe, report)
+    if args.part in ("b", "all"):
+        part_b(exe, report, listen=not args.no_listen and sys.stdin.isatty())
+
+    if args.file:
+        listen = not args.no_listen and sys.stdin.isatty()
+        part_c(exe, report, args.file, listen)
+
+    c = report.counts()
+    summary = f"{c['PASS']} passed, {c['FAIL']} failed, {c['SKIP']} skipped"
+    print(f"\n{summary}")
+    lines = [f"engine: {exe}", f"version: {version}", f"system: {platform.platform()}", ""]
+    lines += [f"[{s}] {i} {n}" + (f" -- {d}" if d else "") for i, n, s, d in report.rows]
+    lines += ["", summary]
+    pathlib.Path(args.report).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"report written to {args.report}")
+    sys.exit(1 if c["FAIL"] else 0)
+
+
+if __name__ == "__main__":
+    main()

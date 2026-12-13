@@ -6,7 +6,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_OPUS};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
@@ -21,6 +21,10 @@ use symphonia::core::units::{TimeBase, Timestamp};
 /// on the test tone that leaves 4 to 13% error, 200 ms leaves 0.1% (-60 dB), and
 /// decoding 200 ms costs a couple of milliseconds.
 const OPUS_PREROLL_MS: u64 = 200;
+
+/// An AAC block overlaps the one before it, so a seek decodes two blocks
+/// ahead of the target and drops them.
+const AAC_PREROLL_FRAMES: u64 = 2048;
 
 /// Symphonia's default codecs plus libopus, which symphonia does not decode.
 fn codecs() -> &'static CodecRegistry {
@@ -95,6 +99,16 @@ pub struct Decoder {
     /// from the start of the pre-skip, so playable frame `n` sits at `n + delay`.
     /// Zero for every other codec.
     opus_delay: u64,
+    /// Frames at the start of the decoded stream that are encoder priming and
+    /// must be dropped (AAC in MP4, from the file's gapless data). Frame
+    /// counters inside the decoder are raw, so playable frame `n` is raw
+    /// frame `n + lead_trim`; everything the caller sees is playable frames.
+    lead_trim: u64,
+    /// Raw frame at which the playable audio ends, when the file says so.
+    end_raw: Option<u64>,
+    /// Frames to decode before a seek target so overlapping transforms (AAC)
+    /// have their previous block. Zero for codecs that do not need it.
+    preroll: u64,
     /// A packet has been decoded. libopus drops the pre-skip from whichever
     /// packet it decodes first, so a seek must not be the first thing it sees.
     primed: bool,
@@ -172,6 +186,22 @@ impl Decoder {
         // Symphonia's Opus length still includes the pre-skip.
         let total_frames = total_frames.map(|t| t.saturating_sub(opus_delay));
 
+        // AAC in MP4: the encoder's priming and padding are in the stream, and
+        // only the file's own gapless data says where the audio really is.
+        let (mut lead_trim, mut end_raw, mut total_frames) = (0, None, total_frames);
+        if params.codec == CODEC_ID_AAC {
+            if let Some(g) = crate::mp4_gapless::read(path, sample_rate) {
+                lead_trim = g.delay;
+                end_raw = Some(g.delay + g.length);
+                total_frames = Some(g.length);
+            }
+        }
+        let preroll = if params.codec == CODEC_ID_AAC {
+            AAC_PREROLL_FRAMES
+        } else {
+            0
+        };
+
         let info = TrackInfo {
             sample_rate,
             channels,
@@ -190,9 +220,12 @@ impl Decoder {
             start_ts,
             info,
             frame_pos: 0,
-            skip_until: 0,
+            skip_until: lead_trim,
             at_end: false,
             read_to_end: false,
+            lead_trim,
+            end_raw,
+            preroll,
             opus_delay,
             primed: false,
         })
@@ -204,7 +237,10 @@ impl Decoder {
 
     /// Index of the next frame [`read`](Self::read) will produce.
     pub fn position_frames(&self) -> u64 {
-        self.frame_pos.max(self.skip_until)
+        let raw = self.frame_pos.max(self.skip_until);
+        // The last packet's padding is decoded but never played.
+        let raw = self.end_raw.map_or(raw, |end| raw.min(end));
+        raw.saturating_sub(self.lead_trim)
     }
 
     /// Seek so the next frame read is exactly `frame` (or the end of the file).
@@ -219,16 +255,17 @@ impl Decoder {
         };
         if self.info.total_frames.is_some_and(|total| target >= total) {
             self.at_end = true;
-            self.frame_pos = target;
-            self.skip_until = target;
+            self.frame_pos = target + self.lead_trim;
+            self.skip_until = target + self.lead_trim;
             return Ok(());
         }
         self.at_end = false;
+        let raw_target = target + self.lead_trim;
 
         // Opus: aim `OPUS_PREROLL_MS` early so libopus has settled by `target`.
         // Near the start there is nothing to seek to, and a fresh decoder is the
         // only one that trims the pre-skip correctly, so start over instead.
-        let mut ts_frames = target;
+        let mut ts_frames = raw_target.saturating_sub(self.preroll);
         if self.opus_delay > 0 {
             let preroll = rate * OPUS_PREROLL_MS / 1000;
             if target <= preroll {
@@ -256,8 +293,8 @@ impl Decoder {
             // The container's own idea of the length can be shorter than ours.
             Err(SymError::SeekError(SeekErrorKind::OutOfRange)) => {
                 self.at_end = true;
-                self.frame_pos = target;
-                self.skip_until = target;
+                self.frame_pos = raw_target;
+                self.skip_until = raw_target;
                 return Ok(());
             }
             Err(e) => return Err(map_error(e)),
@@ -272,7 +309,7 @@ impl Decoder {
             return Ok(());
         }
         self.frame_pos = landed.saturating_sub(self.opus_delay);
-        self.skip_until = target;
+        self.skip_until = raw_target;
         Ok(())
     }
 
@@ -353,10 +390,23 @@ impl Decoder {
             if drop > 0 {
                 out.drain(start..start + drop * channels);
             }
+            let first_kept = self.frame_pos + drop as u64;
             self.frame_pos += frames as u64;
 
-            let kept = frames - drop;
+            let mut kept = frames - drop;
+            // Stop at the end of the playable audio, dropping encoder padding.
+            if let Some(end) = self.end_raw {
+                let allowed = end.saturating_sub(first_kept).min(kept as u64) as usize;
+                if allowed < kept {
+                    out.truncate(start + allowed * channels);
+                    kept = allowed;
+                    self.at_end = true;
+                }
+            }
             if kept == 0 {
+                if self.at_end {
+                    return Ok(None);
+                }
                 continue;
             }
             return Ok(Some(kept));

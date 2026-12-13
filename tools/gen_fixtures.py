@@ -7,6 +7,7 @@ Every file is a 0.5 s sine (440 Hz, amplitude 0.5). The stereo file carries
 440 Hz on the left and 880 Hz on the right so channel order can be checked.
 """
 import pathlib
+import struct
 import sys
 
 import numpy as np
@@ -64,6 +65,66 @@ def write_opus(name, freqs):
             container.mux(packet)
 
 
+def _box(buf, off):
+    size = struct.unpack(">I", buf[off:off + 4])[0]
+    return size, buf[off + 4:off + 8]
+
+
+def _find_child(buf, start, end, typ):
+    off = start
+    while off + 8 <= end:
+        size, t = _box(buf, off)
+        if t == typ:
+            return off, size
+        off += size
+    raise KeyError(typ)
+
+
+def patch_edit_list(src, dst, segment, media_time):
+    """Copy `src` with its (single, version 0) edit list rewritten, the way
+    ffmpeg writes it: skip `media_time` frames of priming, play `segment`."""
+    data = bytearray(open(src, "rb").read())
+    i = data.find(b"elst")
+    assert i > 0 and data[i + 4] == 0, "expected a version 0 edit list"
+    assert struct.unpack(">I", data[i + 8:i + 12])[0] == 1, "expected one edit"
+    struct.pack_into(">Ii", data, i + 12, segment, media_time)
+    open(dst, "wb").write(data)
+
+
+def add_itunsmpb(src, dst, delay, padding, total):
+    """Copy `src` with an iTunSMPB tag appended to moov/udta/meta/ilst. Needs
+    moov last in the file and each of those boxes last in its parent, which is
+    how PyAV's ipod muxer writes them, so no chunk offset moves."""
+    data = bytearray(open(src, "rb").read())
+    text = (
+        f" 00000000 {delay:08X} {padding:08X} {total:016X}"
+        " 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000"
+    ).encode()
+
+    def mk(typ, body):
+        return struct.pack(">I", len(body) + 8) + typ + body
+
+    item = mk(
+        b"----",
+        mk(b"mean", b"\0\0\0\0com.apple.iTunes")
+        + mk(b"name", b"\0\0\0\0iTunSMPB")
+        + mk(b"data", b"\0\0\0\x01\0\0\0\0" + text),
+    )
+
+    chain = []
+    start, end = 0, len(data)
+    for typ, skip in ((b"moov", 8), (b"udta", 8), (b"meta", 12), (b"ilst", 8)):
+        off, size = _find_child(data, start, end, typ)
+        assert off + size == end, f"{typ!r} must be the last box in its parent"
+        chain.append((off, size))
+        start, end = off + skip, off + size
+    assert chain[0][0] + chain[0][1] == len(data), "moov must be last in the file"
+    for off, size in chain:
+        struct.pack_into(">I", data, off, size + len(item))
+    data += item
+    open(dst, "wb").write(data)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     write_sf("sine_16_44100.flac", 44100, [440], "FLAC", "PCM_16")
@@ -75,6 +136,11 @@ def main():
     write_sf("sine_44100.ogg", 44100, [440], "OGG", "VORBIS")
     write_sf("sine_44100.mp3", 44100, [440], "MP3", "MPEG_LAYER_III")
     write_aac("sine_44100.m4a", 44100, [440])
+    # The AAC file above carries 1024 frames of priming and 478 of padding
+    # around 22050 frames of tone. These two say so the two ways real files do.
+    base = OUT / "sine_44100.m4a"
+    patch_edit_list(base, OUT / "sine_44100_elst.m4a", 22050, 1024)
+    add_itunsmpb(base, OUT / "sine_44100_smpb.m4a", 1024, 478, 22050)
     write_opus("sine_48000.opus", [440])
     write_opus("stereo_48000.opus", [440, 880])
 

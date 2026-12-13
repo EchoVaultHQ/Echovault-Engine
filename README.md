@@ -23,10 +23,117 @@ printf '{"id":1,"cmd":"hello","protocol_version":1}\n{"cmd":"shutdown"}\n' | car
 ```
 
 ```
-{"event":"ready","protocol_version":1,"engine_version":"0.0.1"}
+{"event":"ready","protocol_version":1,"engine_version":"0.1.0-alpha.1"}
 {"event":"ack","id":1}
 {"event":"ack","id":null}
 ```
+
+## Manual testing
+
+CI proves the engine decodes and plays to a null output on three OSes. It cannot
+hear anything, so this section is how a person checks the parts that need a real
+sound card and real ears. Run it on each OS you care about and send back the
+report file.
+
+### 1. Get the right build
+
+You need the Rust toolchain (`rustup`), `cmake` and a C compiler (libopus is
+built from source), and Python 3 (standard library only). On Linux also
+`sudo apt install libasound2-dev`.
+
+```bash
+git switch feat/phase2-gapless      # or main, once PR #5 is merged
+cargo build -p echovault-engine     # first build takes a few minutes
+```
+
+The checks need the fixtures in `crates/engine-core/tests/fixtures/`, which are
+committed. If the script says fixtures are missing, you are on the wrong branch.
+
+### 2. Run the checks
+
+```bash
+python tools/manual_check.py
+```
+
+Turn your volume to something comfortable first: the script plays about twenty
+short tones (half a second each) at half the engine's volume. It runs in parts:
+
+| Part | Needs | What it does |
+| --- | --- | --- |
+| **A** | nothing (`--null-output`) | The protocol, errors, every format playing to `ended` with the right length, seek, pause, stop, volume, shutdown. 28 checks, about 10 seconds |
+| **B** | speakers or headphones | Plays every fixture on the real default device, then device switching. It asks you what you heard |
+| **C** | your own music | `--file PATH`, repeatable: plays each file, jumps to the middle, asks if it sounded right |
+
+Useful flags: `--part a` (no sound at all), `--no-listen` (play on the device but
+do not ask questions), `--engine PATH` (test a downloaded binary instead of your
+build), `--report FILE` (default `manual-check-report.txt`).
+
+When it asks "Did you hear..." press Enter for yes, `n` for no, `s` to skip.
+Answer `n` for anything that is not a clean steady tone: a click or pop at the
+start or end, a crackle, a wrong pitch, silence, a stutter.
+
+### 3. Try it on real music
+
+The fixtures are synthetic half-second tones. Real files catch what they cannot,
+so pick a few of your own, ideally one of each:
+
+```bash
+python tools/manual_check.py --part a --file "D:/Music/song.flac" --file "D:/Music/song.m4a" --file "D:/Music/song.opus"
+```
+
+Worth including: a 24-bit or 96 kHz FLAC, an MP3, an M4A ripped by iTunes (it
+carries real gapless data), an Opus file, and a mono file. For each, the script
+plays it, jumps to the middle of the track after three seconds, and asks if it
+started cleanly and sounded right after the jump.
+
+### 4. Things only a long track can show
+
+For these use the interactive shell with a track a few minutes long:
+
+```bash
+python tools/engine_shell.py
+```
+
+```
+> load D:/Music/long-song.flac
+> play
+> seek 90          jump to 1:30: it should sound right at once, with no burst of noise
+> pause            silence, and the position stops moving
+> play             carries on from the same place
+> vol 0.2          quieter
+> devices          lists the outputs, with a number each
+> device 1         switch to the second one while it plays: the sound moves, the position does not jump
+> device default   back to the system default
+> quit
+```
+
+The unplug test: play a long track on headphones (`device N`), then pull the
+headphones out. The engine should fall back to the system default device and
+keep playing from the same place (look for a `[engine log]` line saying so), not
+stop or crash. Plug them back in and `device N` again.
+
+### 5. What to send back
+
+1. The contents of `manual-check-report.txt` (it lists every check with its
+   result, and which files needed format conversion).
+2. Your OS and version, and the names of the devices from check B1.
+3. In your own words, anything you heard that was not a clean tone: which file,
+   where (start, end, after a jump), and what it sounded like.
+4. For section 4, what happened on each command.
+
+A `FAIL` line says what it expected and what it got; that is usually enough to
+find the bug.
+
+### What the checks cannot tell you
+
+- **Resampling.** The engine only resamples when the device does not offer the
+  file's sample rate. Many devices offer every rate, so Part B may show no
+  `converting` line with two different Hz values. In that case the resampler was
+  not used on your machine; the unit tests cover it, and a device that is
+  limited to 48 kHz (many USB and Bluetooth outputs) is the real test.
+- **Gapless between tracks.** Not built yet. Today each track's length is exact
+  (no priming at the start, no padding at the end), which gapless needs.
+- **The app.** This tests the engine on its own. The app does not use it yet.
 
 ## Layout
 
@@ -37,6 +144,7 @@ printf '{"id":1,"cmd":"hello","protocol_version":1}\n{"cmd":"shutdown"}\n' | car
 | `crates/engine-cli` | The `echovault-engine` binary |
 | `docs/PLAN.md` | Phased implementation plan |
 | `docs/PROTOCOL.md` | The stdin/stdout protocol |
+| `tools/manual_check.py`, `tools/engine_shell.py` | Manual test driver and interactive shell (see Manual testing) |
 
 ## Development
 

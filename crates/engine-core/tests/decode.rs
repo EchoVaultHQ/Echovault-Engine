@@ -327,3 +327,95 @@ fn opus_seek_works_after_reading_and_after_reaching_the_end() {
     assert_opus_seek_matches(name, 5_000, &mut dec, &reference);
     assert_opus_seek_matches(name, 0, &mut dec, &reference);
 }
+
+#[test]
+fn mp3_and_vorbis_are_already_sample_exact() {
+    // Symphonia applies the LAME/Xing and Vorbis granule trimming itself.
+    for name in ["sine_44100.mp3", "sine_44100.ogg"] {
+        let (samples, dec) = decode_all(name);
+        assert_eq!(samples.len(), 22_050, "{name} decoded frames");
+        assert_eq!(dec.info().total_frames, Some(22_050), "{name} stated");
+    }
+}
+
+/// The two ways a real M4A says where its audio is, on the same stream: 1024
+/// frames of priming, 22050 of tone, 478 of padding.
+const GAPLESS_AAC: [&str; 2] = ["sine_44100_elst.m4a", "sine_44100_smpb.m4a"];
+
+#[test]
+fn aac_gapless_data_trims_the_priming_and_the_padding() {
+    for name in GAPLESS_AAC {
+        let (samples, dec) = decode_all(name);
+        assert_eq!(samples.len(), 22_050, "{name} decoded frames");
+        assert_eq!(dec.info().total_frames, Some(22_050), "{name} stated");
+        assert_eq!(dec.info().duration_ms(), Some(500), "{name} duration");
+        assert_eq!(dec.position_frames(), 22_050, "{name} position at the end");
+    }
+}
+
+#[test]
+fn aac_without_the_trim_would_be_1024_frames_off() {
+    // The same audio with no start trim: the tone arrives 1024 frames late.
+    // This is what the trimmed files above are compared against.
+    let (untrimmed, _) = decode_all("sine_44100.m4a");
+    let (trimmed, _) = decode_all("sine_44100_elst.m4a");
+    assert_eq!(&untrimmed[1024..1024 + 20_000], &trimmed[..20_000]);
+}
+
+#[test]
+fn aac_tone_starts_where_the_source_does() {
+    for name in GAPLESS_AAC {
+        let (samples, _) = decode_all(name);
+        for (i, s) in samples.iter().enumerate().take(21_000).skip(1_000) {
+            let want = sine(44_100, 440.0, i as u64);
+            assert!((s - want).abs() < 0.05, "{name} frame {i}: {s} vs {want}");
+        }
+    }
+}
+
+#[test]
+fn an_edit_list_that_only_trims_the_end_is_applied() {
+    let (samples, dec) = decode_all("sine_44100.m4a");
+    assert_eq!(samples.len(), 23_074);
+    assert_eq!(dec.info().total_frames, Some(23_074));
+}
+
+#[test]
+fn aac_seek_lands_on_the_right_frame() {
+    for name in GAPLESS_AAC {
+        let (reference, _) = decode_all(name);
+        for target in [0, 1, 500, 2_047, 2_048, 11_025, 20_000, 22_049] {
+            let mut dec = Decoder::open(&fixture(name)).unwrap();
+            dec.seek_frames(target).unwrap();
+            assert_eq!(dec.position_frames(), target, "{name} position after seek");
+            let mut got = Vec::new();
+            while dec.read(&mut got).unwrap().is_some() {}
+            assert_eq!(
+                got.len(),
+                reference.len() - target as usize,
+                "{name} @ {target}: frames left"
+            );
+            let worst = got
+                .iter()
+                .zip(&reference[target as usize..])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(worst < 0.01, "{name} @ {target}: worst error {worst}");
+        }
+    }
+}
+
+#[test]
+fn aac_seek_works_after_reading_and_after_reaching_the_end() {
+    let name = "sine_44100_smpb.m4a";
+    let (reference, _) = decode_all(name);
+    let mut dec = Decoder::open(&fixture(name)).unwrap();
+    let mut scratch = Vec::new();
+    while dec.read(&mut scratch).unwrap().is_some() {}
+    for target in [10_000u64, 0, 22_050] {
+        dec.seek_frames(target).unwrap();
+        let mut got = Vec::new();
+        while dec.read(&mut got).unwrap().is_some() {}
+        assert_eq!(got.len(), reference.len() - target as usize, "@ {target}");
+    }
+}
