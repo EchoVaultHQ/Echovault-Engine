@@ -50,7 +50,7 @@ pub struct OutputStream {
     detail: StreamDetail,
     /// Keeps the platform stream (or the null drain thread) alive; dropping
     /// the `OutputStream` stops it.
-    _keepalive: Option<Box<dyn Any>>,
+    _keepalive: Vec<Box<dyn Any>>,
 }
 
 /// A handle a backend keeps (in an error callback, a device thread) to tell
@@ -82,15 +82,16 @@ pub fn new_stream(format: StreamFormat, buffer: Duration) -> (OutputStream, Outp
         format,
         device_latency: Duration::ZERO,
         detail: StreamDetail::default(),
-        _keepalive: None,
+        _keepalive: Vec::new(),
     };
     (stream, callback)
 }
 
 impl OutputStream {
-    /// Attach the backend's handle (a cpal stream, a thread guard).
+    /// Attach a handle that must live as long as the stream (a cpal stream, a
+    /// thread guard). May be called more than once; all are dropped with it.
     pub fn keep_alive(&mut self, handle: Box<dyn Any>) {
-        self._keepalive = Some(handle);
+        self._keepalive.push(handle);
     }
 
     /// Latency the device adds on top of the ring buffer, if the backend knows it.

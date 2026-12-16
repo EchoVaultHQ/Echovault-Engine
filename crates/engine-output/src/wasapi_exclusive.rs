@@ -386,6 +386,33 @@ fn init_client(device: &wasapi::Device, wave: &WaveFormat) -> Result<AudioClient
     }
 }
 
+/// Ask the Multimedia Class Scheduler for "Pro Audio" scheduling on this
+/// thread, so the device loop is not starved by ordinary work. Reverts when
+/// dropped (also when the thread ends).
+struct Mmcss(windows::Win32::Foundation::HANDLE);
+
+impl Mmcss {
+    fn pro_audio() -> Option<Mmcss> {
+        use windows::core::w;
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let mut task_index = 0u32;
+        // SAFETY: `task_index` is a valid out pointer for the call, and the
+        // task name is a static, NUL-terminated wide string.
+        unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) }
+            .ok()
+            .map(Mmcss)
+    }
+}
+
+impl Drop for Mmcss {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+        // SAFETY: the handle came from AvSetMmThreadCharacteristicsW on this
+        // thread and is reverted once.
+        let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
 impl Running {
     /// The device loop. Blocks until `stop` is set or the device fails.
     fn run(self, mut callback: OutputCallback, dither: bool, stop: &AtomicBool) {
@@ -398,6 +425,10 @@ impl Running {
             buffer_frames,
         } = self;
         let failed = callback.failure_flag();
+        let _mmcss = Mmcss::pro_audio();
+        if _mmcss.is_none() {
+            eprintln!("engine :: could not get Pro Audio scheduling for the output thread");
+        }
         let mut packer = Packer::new(pack, dither);
         // Everything the loop touches is allocated here, once.
         let mut samples = vec![0.0f32; buffer_frames * channels];

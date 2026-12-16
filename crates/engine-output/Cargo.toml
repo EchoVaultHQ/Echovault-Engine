@@ -20,3 +20,5 @@ cpal = { version = "0.18", optional = true }
 # WASAPI exclusive mode (cpal's backend is shared only).
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"
+# MMCSS ("Pro Audio") scheduling for the device loop.
+windows = { version = "0.62", features = ["Win32_System_Threading"] }

@@ -89,11 +89,21 @@ impl Engine {
     /// `sink` runs on the player thread (some platform stream handles are not
     /// `Send`), so the output is created there, not here.
     pub fn new(sink: SinkFactory, events: Sender<Event>) -> Self {
+        Self::with_idle_release(sink, events, player::IDLE_RELEASE)
+    }
+
+    /// Like [`new`](Self::new), with how long an exclusive device may sit idle
+    /// before it is released (see `player::IDLE_RELEASE`).
+    pub fn with_idle_release(
+        sink: SinkFactory,
+        events: Sender<Event>,
+        idle_release: std::time::Duration,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let thread_events = events.clone();
         let handle = thread::Builder::new()
             .name("player".into())
-            .spawn(move || player::run(sink, rx, thread_events))
+            .spawn(move || player::run(sink, rx, thread_events, idle_release))
             .expect("spawn player thread");
         Engine {
             events,
@@ -199,11 +209,16 @@ impl Engine {
             }
             Command::ListDevices => self.forward(id, Msg::ListDevices { id }),
             Command::SetDevice { device } => self.forward(id, Msg::SetDevice { id, device }),
-            Command::SetOutput { device, mode } => self.forward(
+            Command::SetOutput {
+                device,
+                mode,
+                bit_perfect,
+            } => self.forward(
                 id,
                 Msg::SetOutput {
                     id,
                     device,
+                    bit_perfect,
                     mode: match mode {
                         echovault_protocol::OutputMode::Shared => {
                             echovault_output::OutputMode::Shared

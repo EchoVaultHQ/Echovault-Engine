@@ -77,12 +77,17 @@ pub enum Msg {
         id: Option<u64>,
         device: Option<String>,
         mode: OutputMode,
+        bit_perfect: bool,
     },
     Shutdown {
         id: Option<u64>,
     },
 }
 
+/// How long an exclusive device may sit unused (paused or stopped) before the
+/// engine lets go of it, so other programs can use the sound card. Playing
+/// again reopens it.
+pub const IDLE_RELEASE: Duration = Duration::from_secs(10);
 const POSITION_EVERY: Duration = Duration::from_millis(100);
 const TICK_WHILE_PLAYING: Duration = Duration::from_millis(5);
 /// How much of a queued track is decoded before it is needed.
@@ -205,11 +210,16 @@ fn feed(
     stream: &mut OutputStream,
     eq: &mut Equalizer,
     replaygain: (ReplayGainMode, f32),
+    bit_perfect: bool,
     written_total: &mut u64,
 ) -> Result<Feed, DecodeError> {
     // Frames are counted in the device's format, which is what the ring holds.
     let channels = usize::from(stream.format().channels);
     loop {
+        if bit_perfect {
+            // The decoded samples go to the device untouched.
+            track.dsp_off = track.pending.len();
+        }
         if track.dsp_off < track.pending.len() {
             // ReplayGain first, then the equaliser (the order the app's graph
             // has), both at the moment the audio goes to the ring.
@@ -263,6 +273,12 @@ struct Player {
     device: Option<String>,
     /// How the device is opened; set by `set_output`.
     mode: OutputMode,
+    /// Bit-perfect was asked for; see `bit_perfect_stream` for whether it holds.
+    bit_perfect: bool,
+    /// The open stream really is bit-perfect (exclusive, the file's own rate
+    /// and channels, deep enough). Tracks that still need converting (a
+    /// gapless join to another format) are not bypassed.
+    bit_perfect_stream: bool,
     stream: Option<OutputStream>,
     /// The format the stream was opened for; the device may run another.
     stream_request: Option<StreamFormat>,
@@ -283,6 +299,9 @@ struct Player {
     reported_underruns: u64,
     /// When the output was last recovered after a device loss.
     last_recovery: Option<Instant>,
+    /// Since when nothing has been playing.
+    idle_since: Option<Instant>,
+    idle_release: Duration,
 }
 
 /// v^3 approximates perceived loudness so the slider feels even.
@@ -290,11 +309,13 @@ fn volume_to_gain(volume: f32) -> f32 {
     volume * volume * volume
 }
 
-pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
+pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>, idle_release: Duration) {
     let mut player = Player {
         sink: factory(),
         device: None,
         mode: OutputMode::Shared,
+        bit_perfect: false,
+        bit_perfect_stream: false,
         stream: None,
         stream_request: None,
         track: None,
@@ -308,6 +329,8 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
         last_position_at: Instant::now(),
         reported_underruns: 0,
         last_recovery: None,
+        idle_since: Some(Instant::now()),
+        idle_release,
     };
 
     loop {
@@ -315,6 +338,16 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
             match rx.recv_timeout(TICK_WHILE_PLAYING) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else if player.holds_idle_exclusive_stream() {
+            // Wake up now and then to let go of a device nobody is playing to.
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => {
+                    player.release_if_idle();
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         } else {
@@ -382,7 +415,7 @@ impl Player {
             Msg::SetVolume { id, volume } => {
                 self.volume = volume.clamp(0.0, 1.0);
                 if let Some(stream) = &self.stream {
-                    stream.set_gain(volume_to_gain(self.volume));
+                    stream.set_gain(self.stream_gain());
                 }
                 self.ack(id);
             }
@@ -421,10 +454,15 @@ impl Player {
                 Err(e) => self.fail(id, ErrorCode::DeviceFailed, e.to_string()),
             },
             Msg::SetDevice { id, device } => {
-                let mode = self.mode;
-                self.set_output(id, device, mode)
+                let (mode, bit_perfect) = (self.mode, self.bit_perfect);
+                self.set_output(id, device, mode, bit_perfect)
             }
-            Msg::SetOutput { id, device, mode } => self.set_output(id, device, mode),
+            Msg::SetOutput {
+                id,
+                device,
+                mode,
+                bit_perfect,
+            } => self.set_output(id, device, mode, bit_perfect),
             Msg::Shutdown { id } => {
                 self.stream = None;
                 self.ack(id);
@@ -434,8 +472,23 @@ impl Player {
         false
     }
 
+    /// The gain the output stage applies: the volume taper, or unity while
+    /// the stream is bit-perfect.
+    fn stream_gain(&self) -> f32 {
+        if self.bit_perfect_stream {
+            1.0
+        } else {
+            volume_to_gain(self.volume)
+        }
+    }
+
     fn set_state(&mut self, state: State) {
         self.state = state;
+        if state == State::Playing {
+            self.idle_since = None;
+        } else if self.idle_since.is_none() {
+            self.idle_since = Some(Instant::now());
+        }
         if let Some(stream) = &self.stream {
             stream.set_playing(state == State::Playing);
         }
@@ -510,8 +563,16 @@ impl Player {
             detail.fallback_reason = Some(why);
             stream.set_detail(detail);
         }
-        stream.set_gain(volume_to_gain(self.volume));
         let device_format = stream.format();
+        // Bit-perfect holds only if nothing between the decoder and the device
+        // changes the samples: exclusive, no conversion, and the device is at
+        // least as deep as the file (24 assumed when the file does not say).
+        let detail = stream.detail().clone();
+        self.bit_perfect_stream = self.bit_perfect
+            && detail.mode == OutputMode::Exclusive
+            && device_format == format
+            && u32::from(detail.bit_depth) >= bit_depth.unwrap_or(24);
+        stream.set_gain(self.stream_gain());
         self.eq = self
             .eq
             .for_format(device_format.sample_rate, device_format.channels);
@@ -524,7 +585,6 @@ impl Player {
                 format.channels
             );
         }
-        let detail = stream.detail().clone();
         self.emit(Event::OutputInfo(OutputInfo {
             device: detail.device,
             device_name: detail.device_name,
@@ -537,6 +597,7 @@ impl Player {
             float: detail.float,
             channels: device_format.channels,
             converting: device_format != format,
+            bit_perfect: self.bit_perfect_stream,
             fallback_reason: detail.fallback_reason,
         }));
         self.stream = Some(stream);
@@ -619,9 +680,59 @@ impl Player {
         });
     }
 
+    /// True while an exclusive device is open and nothing is playing to it.
+    fn holds_idle_exclusive_stream(&self) -> bool {
+        self.state != State::Playing
+            && self
+                .stream
+                .as_ref()
+                .is_some_and(|s| s.detail().mode == OutputMode::Exclusive)
+    }
+
+    /// Let go of an exclusive device that has been idle long enough. The track
+    /// stays loaded at its position; [`ensure_stream`](Self::ensure_stream)
+    /// reopens the device when it is needed again.
+    fn release_if_idle(&mut self) {
+        if !self.holds_idle_exclusive_stream()
+            || self
+                .idle_since
+                .is_none_or(|t| t.elapsed() < self.idle_release)
+        {
+            return;
+        }
+        if self.track.is_some() {
+            // Park the decoder where the listener is, so a reopen resumes there.
+            let at = self.current_frame();
+            if self.reposition(at).is_err() {
+                return;
+            }
+        }
+        eprintln!("engine :: releasing the idle exclusive output device");
+        self.stream = None;
+        self.stream_request = None;
+    }
+
+    /// Reopen the output if it was released while idle. False (with the error
+    /// sent) if the device cannot be had again.
+    fn ensure_stream(&mut self, id: Option<u64>) -> bool {
+        if self.stream.is_some() || self.track.is_none() {
+            return true;
+        }
+        if !self.reopen_current(id) {
+            return false;
+        }
+        if self.state != State::Playing {
+            self.idle_since = Some(Instant::now());
+        }
+        true
+    }
+
     fn play(&mut self, id: Option<u64>) {
         if self.track.is_none() {
             self.fail(id, ErrorCode::BadRequest, "no track loaded");
+            return;
+        }
+        if !self.ensure_stream(id) {
             return;
         }
         self.set_state(State::Playing);
@@ -674,6 +785,9 @@ impl Player {
             return;
         };
         let frame = position_ms * u64::from(track.info.sample_rate) / 1000;
+        if !self.ensure_stream(id) {
+            return;
+        }
         match self.reposition(frame) {
             Ok(()) => {
                 self.ack(id);
@@ -683,7 +797,13 @@ impl Player {
         }
     }
 
-    fn set_output(&mut self, id: Option<u64>, device: Option<String>, mode: OutputMode) {
+    fn set_output(
+        &mut self,
+        id: Option<u64>,
+        device: Option<String>,
+        mode: OutputMode,
+        bit_perfect: bool,
+    ) {
         if let Some(wanted) = &device {
             let known = self
                 .sink
@@ -701,6 +821,7 @@ impl Player {
         }
         self.device = device;
         self.mode = mode;
+        self.bit_perfect = bit_perfect;
         if self.track.is_none() {
             // Nothing to carry on with. Drop any idle stream so the next load
             // opens the device the new way instead of reusing the old one.
@@ -860,6 +981,7 @@ impl Player {
             written_total,
             eq,
             replaygain,
+            bit_perfect_stream,
             ..
         } = self;
         let (Some(current), Some(stream)) = (track.as_mut(), stream.as_mut()) else {
@@ -872,7 +994,8 @@ impl Player {
             return Ok(());
         }
         if current.end_at.is_none() {
-            if let Feed::RingFull = feed(current, stream, eq, *replaygain, written_total)? {
+            let bypass = *bit_perfect_stream && current.converter.is_passthrough();
+            if let Feed::RingFull = feed(current, stream, eq, *replaygain, bypass, written_total)? {
                 return Ok(());
             }
         }
@@ -880,7 +1003,10 @@ impl Player {
         match next.as_mut() {
             Some(queued) if queued.end_at.is_none() => {
                 queued.start_at = join;
-                if let Feed::RingFull = feed(queued, stream, eq, *replaygain, written_total)? {
+                let bypass = *bit_perfect_stream && queued.converter.is_passthrough();
+                if let Feed::RingFull =
+                    feed(queued, stream, eq, *replaygain, bypass, written_total)?
+                {
                     return Ok(());
                 }
                 stream.finish();
@@ -952,6 +1078,9 @@ impl Player {
             self.ack(id);
             return;
         };
+        if self.track.is_some() && !self.ensure_stream(id) {
+            return;
+        }
         if self.track.is_none() || self.stream.is_none() {
             self.fail(id, ErrorCode::BadRequest, "no track loaded");
             return;

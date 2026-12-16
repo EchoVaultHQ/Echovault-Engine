@@ -89,6 +89,12 @@ pub enum Command {
         #[serde(default)]
         device: Option<String>,
         mode: OutputMode,
+        /// Play the decoded samples untouched: no volume, equaliser or
+        /// ReplayGain. Takes effect only when `output_info.bit_perfect` says
+        /// so (exclusive, no conversion, device at least as deep as the file).
+        /// Default false.
+        #[serde(default)]
+        bit_perfect: bool,
     },
     Shutdown,
 }
@@ -254,6 +260,10 @@ pub struct OutputInfo {
     /// True when the file was converted to reach this format (resampled or
     /// remixed). False means the samples go out as decoded.
     pub converting: bool,
+    /// True when the samples reach the device exactly as decoded: volume,
+    /// equaliser and ReplayGain are bypassed for this stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bit_perfect: bool,
     /// Set when `exclusive` was asked for and the engine fell back to shared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
@@ -421,7 +431,8 @@ mod tests {
             req.command,
             Command::SetOutput {
                 device: Some("d:1".into()),
-                mode: OutputMode::Exclusive
+                mode: OutputMode::Exclusive,
+                bit_perfect: false,
             }
         );
         // The device may be left out for the default.
@@ -430,9 +441,20 @@ mod tests {
             req.command,
             Command::SetOutput {
                 device: None,
-                mode: OutputMode::Shared
+                mode: OutputMode::Shared,
+                bit_perfect: false,
             }
         );
+        let req: Request =
+            serde_json::from_str(r#"{"cmd":"set_output","mode":"exclusive","bit_perfect":true}"#)
+                .unwrap();
+        assert!(matches!(
+            req.command,
+            Command::SetOutput {
+                bit_perfect: true,
+                ..
+            }
+        ));
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"set_output","mode":"loud"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"set_output"}"#).is_err());
 
@@ -445,6 +467,7 @@ mod tests {
             float: false,
             channels: 2,
             converting: false,
+            bit_perfect: false,
             fallback_reason: None,
         });
         let json = serde_json::to_string(&info).unwrap();
