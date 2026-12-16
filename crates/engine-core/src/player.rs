@@ -15,8 +15,11 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use echovault_output::{AudioSink, OutputStream, SinkError, StreamFormat};
-use echovault_protocol::{DeviceInfo, ErrorCode, Event, ReplayGainValues};
+use echovault_output::{AudioSink, OpenRequest, OutputMode, OutputStream, SinkError, StreamFormat};
+use echovault_protocol::{
+    DeviceCapabilities, DeviceInfo, ErrorCode, Event, OutputInfo, OutputMode as WireMode,
+    ReplayGainValues,
+};
 
 use crate::convert::Converter;
 use crate::decoder::{DecodeError, Decoder, TrackInfo};
@@ -69,6 +72,11 @@ pub enum Msg {
     SetDevice {
         id: Option<u64>,
         device: Option<String>,
+    },
+    SetOutput {
+        id: Option<u64>,
+        device: Option<String>,
+        mode: OutputMode,
     },
     Shutdown {
         id: Option<u64>,
@@ -253,6 +261,8 @@ fn feed(
 struct Player {
     sink: Box<dyn AudioSink>,
     device: Option<String>,
+    /// How the device is opened; set by `set_output`.
+    mode: OutputMode,
     stream: Option<OutputStream>,
     /// The format the stream was opened for; the device may run another.
     stream_request: Option<StreamFormat>,
@@ -271,6 +281,8 @@ struct Player {
     events: Sender<Event>,
     last_position_at: Instant,
     reported_underruns: u64,
+    /// When the output was last recovered after a device loss.
+    last_recovery: Option<Instant>,
 }
 
 /// v^3 approximates perceived loudness so the slider feels even.
@@ -282,6 +294,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
     let mut player = Player {
         sink: factory(),
         device: None,
+        mode: OutputMode::Shared,
         stream: None,
         stream_request: None,
         track: None,
@@ -294,6 +307,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
         events,
         last_position_at: Instant::now(),
         reported_underruns: 0,
+        last_recovery: None,
     };
 
     loop {
@@ -315,6 +329,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
                 return;
             }
         }
+        player.check_output();
         if player.state == State::Playing {
             player.tick();
         }
@@ -394,12 +409,22 @@ impl Player {
                             id: d.id,
                             name: d.name,
                             is_default: d.is_default,
+                            capabilities: d.capabilities.map(|c| DeviceCapabilities {
+                                exclusive: c.exclusive,
+                                sample_rates: c.sample_rates,
+                                bit_depths: c.bit_depths,
+                                max_channels: c.max_channels,
+                            }),
                         })
                         .collect(),
                 }),
                 Err(e) => self.fail(id, ErrorCode::DeviceFailed, e.to_string()),
             },
-            Msg::SetDevice { id, device } => self.set_device(id, device),
+            Msg::SetDevice { id, device } => {
+                let mode = self.mode;
+                self.set_output(id, device, mode)
+            }
+            Msg::SetOutput { id, device, mode } => self.set_output(id, device, mode),
             Msg::Shutdown { id } => {
                 self.stream = None;
                 self.ack(id);
@@ -419,17 +444,72 @@ impl Player {
         }
     }
 
-    fn open_stream(&mut self, format: StreamFormat) -> Result<(), SinkError> {
-        let stream = match self.sink.open(format, self.device.as_deref()) {
+    fn open_stream(
+        &mut self,
+        format: StreamFormat,
+        bit_depth: Option<u32>,
+    ) -> Result<(), SinkError> {
+        fn request(
+            format: StreamFormat,
+            bit_depth: Option<u32>,
+            device: Option<&str>,
+            mode: OutputMode,
+        ) -> OpenRequest<'_> {
+            OpenRequest {
+                format,
+                bit_depth: bit_depth.map(|b| b.min(32) as u16),
+                device,
+                mode,
+            }
+        }
+        let mut fallback_reason = None;
+        let mut result = self.sink.open_output(&request(
+            format,
+            bit_depth,
+            self.device.as_deref(),
+            self.mode,
+        ));
+        // Exclusive was refused (held by another program, no format fits, no
+        // such mode): play in shared mode rather than not at all, and say why.
+        if let Err(SinkError::ExclusiveUnavailable(why)) = &result {
+            eprintln!("engine :: exclusive output unavailable ({why}), using shared mode");
+            fallback_reason = Some(why.clone());
+            result = self.sink.open_output(&request(
+                format,
+                bit_depth,
+                self.device.as_deref(),
+                OutputMode::Shared,
+            ));
+        }
+        let mut stream = match result {
             Ok(s) => s,
             // The chosen device vanished (unplugged): carry on with the default.
             Err(SinkError::DeviceNotFound(id)) if self.device.is_some() => {
                 eprintln!("engine :: output device {id} is gone, using the default");
                 self.device = None;
-                self.sink.open(format, None)?
+                match self
+                    .sink
+                    .open_output(&request(format, bit_depth, None, self.mode))
+                {
+                    Err(SinkError::ExclusiveUnavailable(why)) => {
+                        fallback_reason = Some(why);
+                        self.sink.open_output(&request(
+                            format,
+                            bit_depth,
+                            None,
+                            OutputMode::Shared,
+                        ))?
+                    }
+                    other => other?,
+                }
             }
             Err(e) => return Err(e),
         };
+        if let Some(why) = fallback_reason {
+            let mut detail = stream.detail().clone();
+            detail.fallback_reason = Some(why);
+            stream.set_detail(detail);
+        }
         stream.set_gain(volume_to_gain(self.volume));
         let device_format = stream.format();
         self.eq = self
@@ -444,6 +524,21 @@ impl Player {
                 format.channels
             );
         }
+        let detail = stream.detail().clone();
+        self.emit(Event::OutputInfo(OutputInfo {
+            device: detail.device,
+            device_name: detail.device_name,
+            mode: match detail.mode {
+                OutputMode::Shared => WireMode::Shared,
+                OutputMode::Exclusive => WireMode::Exclusive,
+            },
+            sample_rate: device_format.sample_rate,
+            bit_depth: detail.bit_depth,
+            float: detail.float,
+            channels: device_format.channels,
+            converting: device_format != format,
+            fallback_reason: detail.fallback_reason,
+        }));
         self.stream = Some(stream);
         self.stream_request = Some(format);
         self.reported_underruns = 0;
@@ -498,7 +593,7 @@ impl Player {
             }
         } else {
             self.stream = None;
-            if let Err(e) = self.open_stream(format) {
+            if let Err(e) = self.open_stream(format, info.bit_depth) {
                 self.fail(id, ErrorCode::DeviceFailed, e.to_string());
                 return;
             }
@@ -588,7 +683,7 @@ impl Player {
         }
     }
 
-    fn set_device(&mut self, id: Option<u64>, device: Option<String>) {
+    fn set_output(&mut self, id: Option<u64>, device: Option<String>, mode: OutputMode) {
         if let Some(wanted) = &device {
             let known = self
                 .sink
@@ -605,8 +700,23 @@ impl Player {
             }
         }
         self.device = device;
+        self.mode = mode;
+        if self.track.is_none() {
+            // Nothing to carry on with. Drop any idle stream so the next load
+            // opens the device the new way instead of reusing the old one.
+            self.stream = None;
+        }
 
-        // Reopen on the new device and carry on from where we were.
+        if !self.reopen_current(id) {
+            return;
+        }
+        self.ack(id);
+    }
+
+    /// Reopen the output for the loaded track and carry on from where it was
+    /// (a new device or mode, or a device that was lost). Errors are reported
+    /// against `id`; returns false if the output could not be restored.
+    fn reopen_current(&mut self, id: Option<u64>) -> bool {
         if let Some(track) = self.track.as_ref() {
             let track_info = track.info.clone();
             let format = StreamFormat {
@@ -615,10 +725,10 @@ impl Player {
             };
             let resume_at = self.current_frame();
             self.stream = None;
-            if let Err(e) = self.open_stream(format) {
+            if let Err(e) = self.open_stream(format, track_info.bit_depth) {
                 self.set_state(State::Stopped);
                 self.fail(id, ErrorCode::DeviceFailed, e.to_string());
-                return;
+                return false;
             }
             // The new device may run a different format: convert for it.
             let converter = self.make_converter(&track_info);
@@ -627,7 +737,7 @@ impl Player {
                 (Err(e), _) => {
                     self.set_state(State::Stopped);
                     self.fail(id, ErrorCode::DeviceFailed, e);
-                    return;
+                    return false;
                 }
                 _ => {}
             }
@@ -640,13 +750,44 @@ impl Player {
             }
             if let Err(e) = self.reposition(resume_at) {
                 self.fail(id, ErrorCode::DecodeFailed, e.to_string());
-                return;
+                return false;
             }
             if let Some(stream) = &self.stream {
                 stream.set_playing(self.state == State::Playing);
             }
         }
-        self.ack(id);
+        true
+    }
+
+    /// If the backend says the device is lost (unplugged, driver reset),
+    /// reopen on the same device, or on the default if it is gone.
+    fn check_output(&mut self) {
+        if !self.stream.as_ref().is_some_and(|s| s.has_failed()) {
+            return;
+        }
+        eprintln!("engine :: output device lost, reopening");
+        if self.track.is_none() {
+            self.stream = None;
+            return;
+        }
+        // A device that fails again at once is not coming back.
+        let too_soon = self
+            .last_recovery
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        self.last_recovery = Some(Instant::now());
+        if too_soon {
+            self.stream = None;
+            self.set_state(State::Stopped);
+            self.fail(
+                None,
+                ErrorCode::DeviceFailed,
+                "the output device keeps failing",
+            );
+            return;
+        }
+        // Exclusive mode may be refused now (another program took the device);
+        // open_stream then plays in shared mode and output_info says so.
+        self.reopen_current(None);
     }
 
     /// Position in frames: where the last seek landed plus what the device played.

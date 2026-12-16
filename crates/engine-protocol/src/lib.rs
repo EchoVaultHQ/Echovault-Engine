@@ -75,11 +75,31 @@ pub enum Command {
         preamp_db: f32,
     },
     ListDevices,
-    /// Switch output device; `None` selects the system default.
+    /// Switch output device; `None` selects the system default. The output
+    /// mode is kept.
     SetDevice {
         device: Option<String>,
     },
+    /// Choose the device and how it is opened. `exclusive` takes the device
+    /// for the engine alone, at the file's own rate and bit depth where the
+    /// device allows it; `shared` goes through the system mixer. If exclusive
+    /// cannot be had, the engine plays in shared mode and `output_info` says why.
+    SetOutput {
+        /// `None` selects the system default, as in `set_device`.
+        #[serde(default)]
+        device: Option<String>,
+        mode: OutputMode,
+    },
     Shutdown,
+}
+
+/// How the output device is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    #[default]
+    Shared,
+    Exclusive,
 }
 
 /// ReplayGain values, in the units the tags use: gains in dB, peaks linear.
@@ -158,6 +178,9 @@ pub enum Event {
     Devices {
         devices: Vec<DeviceInfo>,
     },
+    /// What the output is actually doing. Sent after every (re)open of the
+    /// device: a load that needs another rate, `set_device`, `set_output`.
+    OutputInfo(OutputInfo),
     /// One file of a `scan`: `loudness` on success, otherwise `error` says why
     /// (not found, unsupported, silent, shorter than 0.4 s...).
     Scanned {
@@ -197,6 +220,43 @@ pub struct DeviceInfo {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+    /// What the device can do, when the engine could find out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<DeviceCapabilities>,
+}
+
+/// What a device accepts in exclusive mode. Shared mode takes whatever the
+/// system mixer runs, so it is not listed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DeviceCapabilities {
+    /// The device can be opened exclusively at all.
+    pub exclusive: bool,
+    /// Sample rates it accepts exclusively, ascending.
+    pub sample_rates: Vec<u32>,
+    /// Bit depths it accepts exclusively (16, 24, 32), ascending.
+    pub bit_depths: Vec<u16>,
+    pub max_channels: u16,
+}
+
+/// The state of the open output stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputInfo {
+    /// Absent for the system default device that the backend cannot name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub device_name: String,
+    pub mode: OutputMode,
+    pub sample_rate: u32,
+    /// Bits per sample the device runs (32 for float).
+    pub bit_depth: u16,
+    pub float: bool,
+    pub channels: u16,
+    /// True when the file was converted to reach this format (resampled or
+    /// remixed). False means the samples go out as decoded.
+    pub converting: bool,
+    /// Set when `exclusive` was asked for and the engine fell back to shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[cfg(test)]
@@ -349,6 +409,65 @@ mod tests {
                 device: Some("x:1".into())
             }
         );
+    }
+
+    #[test]
+    fn output_commands_and_info_have_the_wire_forms_the_docs_give() {
+        let req: Request = serde_json::from_str(
+            r#"{"id":2,"cmd":"set_output","device":"d:1","mode":"exclusive"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            req.command,
+            Command::SetOutput {
+                device: Some("d:1".into()),
+                mode: OutputMode::Exclusive
+            }
+        );
+        // The device may be left out for the default.
+        let req: Request = serde_json::from_str(r#"{"cmd":"set_output","mode":"shared"}"#).unwrap();
+        assert_eq!(
+            req.command,
+            Command::SetOutput {
+                device: None,
+                mode: OutputMode::Shared
+            }
+        );
+        assert!(serde_json::from_str::<Request>(r#"{"cmd":"set_output","mode":"loud"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"cmd":"set_output"}"#).is_err());
+
+        let info = Event::OutputInfo(OutputInfo {
+            device: Some("d:1".into()),
+            device_name: "DAC".into(),
+            mode: OutputMode::Exclusive,
+            sample_rate: 96_000,
+            bit_depth: 24,
+            float: false,
+            channels: 2,
+            converting: false,
+            fallback_reason: None,
+        });
+        let json = serde_json::to_string(&info).unwrap();
+        assert_eq!(
+            json,
+            r#"{"event":"output_info","device":"d:1","device_name":"DAC","mode":"exclusive","sample_rate":96000,"bit_depth":24,"float":false,"channels":2,"converting":false}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), info);
+
+        // A device without capabilities serialises as before (additive change).
+        let dev = DeviceInfo {
+            id: "a".into(),
+            name: "A".into(),
+            is_default: true,
+            capabilities: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&dev).unwrap(),
+            r#"{"id":"a","name":"A","is_default":true}"#
+        );
+        let old: DeviceInfo =
+            serde_json::from_str(r#"{"id":"a","name":"A","is_default":true}"#).unwrap();
+        assert_eq!(old, dev);
     }
 
     #[test]

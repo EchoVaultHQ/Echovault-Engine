@@ -15,5 +15,6 @@ first (see `docs/PLAN.md`, "Licence rules").
 | ebur128 | 0.1 | MIT | EBU R128 / ITU-R BS.1770 loudness measurement (a Rust port of libebur128) |
 | opusic-sys (bundled libopus 1.x) | 0.7 | BSD-3-Clause | The libopus decoder, compiled from source into the binary with `cmake`. Not linked from the system |
 | cpal | 0.18 | Apache-2.0 | Shared-mode device output (and its platform bindings: `windows`, `coreaudio-rs`, `alsa`) |
+| wasapi | 0.28 | MIT | WASAPI exclusive-mode output on Windows (Windows builds only; its `windows` bindings are MIT OR Apache-2.0) |
 
 Dev-only (tests, not shipped): md-5 (MIT OR Apache-2.0) for the FLAC bit-exactness check.

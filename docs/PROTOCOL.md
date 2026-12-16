@@ -40,6 +40,7 @@ backend.
 | `shutdown` | | `ack`, then exit | implemented |
 | `list_devices` | | `devices` | implemented |
 | `set_device` | `device` (an id from `devices`, or `null` for the system default) | `ack` / `error` (`device_failed`) | implemented |
+| `set_output` | `device` (as `set_device`; may be left out for the default), `mode` (`shared`, `exclusive`) | `ack`, then `output_info` once the device is open (see below); `error` (`device_failed`) for an unknown device | implemented (the sinks that honour `exclusive` are added per OS) |
 | `load` | `path`, optional `replay_gain` | `ack`, then `track_changed`; `error` on failure | implemented |
 | `play` / `pause` / `stop` | | `ack` | implemented |
 | `seek` | `position_ms` | `ack`, then one `position` | implemented |
@@ -78,6 +79,12 @@ Playback semantics:
   - A `set_next` that arrives while the loaded track is still audible still joins with no gap, even when the whole track is already buffered. One that arrives after it has been played out is too late: `ended` has already been sent and the app must `load`.
   - `load` clears the queue. `seek`, `stop`, `pause` and `set_device` keep it (a seek or device change restarts its pre-decoding). `set_next` with `null` clears it. A failed `set_next` leaves the existing queue as it was.
   - If the queued track fails to decode while pre-decoding, it is dropped and the loaded track ends with `ended`.
+- Output modes: `shared` goes through the system mixer at the rate it runs (what the engine did before). `exclusive` takes the device for the engine alone and opens it at the file's own rate, channel count and bit depth where the device accepts them, so nothing is resampled or mixed. Rules:
+  - Nothing resamples inside an exclusive device, so a file the device cannot take is converted by the engine: first to a clean multiple of the file's rate if one is offered (44.1 kHz to 88.2 kHz), else the lowest rate above, else the highest below; channels fall back to stereo; the bit depth is the smallest offered that holds the file's, else the deepest. `output_info.converting` is true whenever the samples do not go out as decoded.
+  - If exclusive access is refused (another program holds the device, the device takes none of the formats, or this build has no exclusive backend), the engine plays in shared mode instead of failing, and `output_info.fallback_reason` says why. The app should show it.
+  - The mode and device belong to the engine, not to a track: they persist across `load`. `set_output` and `set_device` with a track loaded reopen the device and carry on from the same position; with nothing loaded they only record the choice.
+  - If the device is lost while it is open (unplugged, driver reset, or no wake-up from an exclusive device for 3 s), the engine reopens it on the same device and carries on from the same position; a new `output_info` says what it got. If the device is gone it plays on the default, and an exclusive device another program has taken is reopened in shared mode. A device that fails again within 2 s stops playback with an `error` `device_failed` (`id` null). Loss is noticed on the next command if the player is paused.
+  - A track of another rate than the open stream is converted to the stream's rate (gapless playback is kept), so in exclusive mode a gapless join across a rate change is resampled rather than switching the device. A `load` of a file with a different format reopens the device at the new rate.
 - Output formats: the engine opens the device with the file's rate and channel count when it can. Otherwise it opens the closest format on offer (keeping the rate if possible, then stereo) and converts: mono is duplicated to both sides, surround is downmixed to stereo (LFE dropped, no clipping), and a different sample rate is resampled. `position_ms` and `duration_ms` always describe the file, not the device. `load` fails with `device_failed` only when the device offers no usable format.
 
 ## Events
@@ -91,7 +98,8 @@ Playback semantics:
 | `position` | `position_ms`, `duration_ms` (0 if unknown) | about every 100 ms while playing, and once after each `seek` |
 | `track_changed` | `path` | a track was loaded, or the queued track (`set_next`) has started playing |
 | `ended` | | the loaded track played to its end |
-| `devices` | `devices: [{id, name, is_default}]` | reply to `list_devices` |
+| `devices` | `devices: [{id, name, is_default, capabilities?}]`; `capabilities` is `{exclusive, sample_rates, bit_depths, max_channels}` when the backend can say what the device accepts exclusively | reply to `list_devices` |
+| `output_info` | `device`, `device_name`, `mode`, `sample_rate`, `bit_depth` (32 for float), `float`, `channels`, `converting`, `fallback_reason` (only after a fallback) | every time the device is (re)opened: a `load` that needs another rate, `set_device`, `set_output`. It is sent before the `ack` of a `load` |
 | `scanned` | `id`, `path`, and `loudness: {integrated_lufs, loudness_range_lu, sample_peak, true_peak, replaygain_gain_db, duration_ms}` or `error` | one file of a `scan` |
 | `scan_done` | `id`, `album: {integrated_lufs, replaygain_gain_db, peak}` (absent if no file measured) | the last event of a `scan` |
 

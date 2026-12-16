@@ -199,6 +199,21 @@ impl Engine {
             }
             Command::ListDevices => self.forward(id, Msg::ListDevices { id }),
             Command::SetDevice { device } => self.forward(id, Msg::SetDevice { id, device }),
+            Command::SetOutput { device, mode } => self.forward(
+                id,
+                Msg::SetOutput {
+                    id,
+                    device,
+                    mode: match mode {
+                        echovault_protocol::OutputMode::Shared => {
+                            echovault_output::OutputMode::Shared
+                        }
+                        echovault_protocol::OutputMode::Exclusive => {
+                            echovault_output::OutputMode::Exclusive
+                        }
+                    },
+                },
+            ),
             Command::SetNext { path, replay_gain } => self.forward(
                 id,
                 Msg::SetNext {

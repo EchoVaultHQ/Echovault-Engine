@@ -10,7 +10,8 @@ use cpal::{Device, FromSample, SampleFormat, SizedSample, StreamConfig};
 
 use crate::negotiate::{choose, FormatRange};
 use crate::{
-    new_stream, AudioSink, DeviceDesc, OutputCallback, OutputStream, SinkError, StreamFormat,
+    new_stream, AudioSink, DeviceDesc, OutputCallback, OutputStream, SinkError, StreamDetail,
+    StreamFormat,
 };
 
 /// Samples converted per pass in the callback. Larger device buffers are
@@ -113,6 +114,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
+    let failed = callback.failure_flag();
     let mut scratch = vec![0.0f32; SCRATCH_SAMPLES - SCRATCH_SAMPLES % channels];
     device
         .build_output_stream(
@@ -126,7 +128,13 @@ where
                     }
                 }
             },
-            |err| eprintln!("engine :: output stream error: {err}"),
+            move |err| {
+                eprintln!("engine :: output stream error: {err}");
+                // The device was unplugged or switched off: the stream is dead.
+                if err.kind() == cpal::ErrorKind::DeviceNotAvailable {
+                    failed.set();
+                }
+            },
             None,
         )
         .map_err(backend)
@@ -151,6 +159,7 @@ impl AudioSink for CpalSink {
                 is_default: default_id.as_deref() == Some(id.as_str()),
                 id,
                 name,
+                capabilities: None,
             });
         }
         Ok(out)
@@ -184,6 +193,21 @@ impl AudioSink for CpalSink {
             ));
         }
         stream.keep_alive(Box::new(cpal_stream));
+        let (bit_depth, float) = match sample_format {
+            SampleFormat::F32 => (32, true),
+            SampleFormat::I32 => (32, false),
+            _ => (16, false),
+        };
+        stream.set_detail(StreamDetail {
+            device: device.id().ok().map(|id| id.to_string()),
+            device_name: device
+                .description()
+                .map(|d| d.name().to_string())
+                .unwrap_or_default(),
+            bit_depth,
+            float,
+            ..StreamDetail::default()
+        });
         Ok(stream)
     }
 }

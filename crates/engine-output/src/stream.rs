@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::callback::OutputCallback;
-use crate::StreamFormat;
+use crate::{StreamDetail, StreamFormat};
 
 /// State shared between the player thread (producer side) and the pull side.
 /// Plain atomics only, so the pull side never blocks.
@@ -22,6 +22,8 @@ pub(crate) struct Shared {
     /// True while the producer is still expected to keep the buffer fed, so a
     /// drained buffer at the end of a track is not counted as an underrun.
     pub(crate) input_active: AtomicBool,
+    /// Set by the backend when the device is gone or has stopped taking audio.
+    pub(crate) failed: AtomicBool,
 }
 
 impl Shared {
@@ -34,6 +36,7 @@ impl Shared {
             frames_played: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             input_active: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         }
     }
 }
@@ -44,9 +47,25 @@ pub struct OutputStream {
     shared: Arc<Shared>,
     format: StreamFormat,
     device_latency: Duration,
+    detail: StreamDetail,
     /// Keeps the platform stream (or the null drain thread) alive; dropping
     /// the `OutputStream` stops it.
     _keepalive: Option<Box<dyn Any>>,
+}
+
+/// A handle a backend keeps (in an error callback, a device thread) to tell
+/// the player its stream is dead. Cheap to clone and safe to use from any thread.
+#[derive(Clone)]
+pub struct FailureFlag(Arc<Shared>);
+
+impl FailureFlag {
+    pub(crate) fn new(shared: Arc<Shared>) -> Self {
+        FailureFlag(shared)
+    }
+
+    pub fn set(&self) {
+        self.0.failed.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Build a connected producer/consumer pair holding `buffer` of audio.
@@ -62,6 +81,7 @@ pub fn new_stream(format: StreamFormat, buffer: Duration) -> (OutputStream, Outp
         shared,
         format,
         device_latency: Duration::ZERO,
+        detail: StreamDetail::default(),
         _keepalive: None,
     };
     (stream, callback)
@@ -80,6 +100,15 @@ impl OutputStream {
 
     pub fn format(&self) -> StreamFormat {
         self.format
+    }
+
+    /// Which device and mode this is, and the bit depth it runs.
+    pub fn detail(&self) -> &StreamDetail {
+        &self.detail
+    }
+
+    pub fn set_detail(&mut self, detail: StreamDetail) {
+        self.detail = detail;
     }
 
     /// Queue interleaved samples. Never blocks: returns how many were taken
@@ -151,6 +180,18 @@ impl OutputStream {
     pub fn flush_done(&self) -> bool {
         self.shared.flush_requested.load(Ordering::Acquire)
             == self.shared.flush_acked.load(Ordering::Acquire)
+    }
+
+    /// The flag backends use to report a lost device (for tests that need to
+    /// simulate one).
+    pub fn failure_flag(&self) -> FailureFlag {
+        FailureFlag(self.shared.clone())
+    }
+
+    /// True once the backend has reported that the device is lost (unplugged,
+    /// invalidated, stalled). The stream is dead; the player reopens it.
+    pub fn has_failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Relaxed)
     }
 
     pub fn underruns(&self) -> u64 {
