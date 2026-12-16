@@ -15,6 +15,9 @@ pub struct PlatformSink {
 
 impl PlatformSink {
     pub fn new() -> Self {
+        // A previous run may have died with a device's rate or format changed.
+        #[cfg(target_os = "macos")]
+        crate::coreaudio_exclusive::restore_after_crash();
         Self::default()
     }
 }
@@ -49,6 +52,17 @@ impl AudioSink for PlatformSink {
                     .map(|(_, c)| c.clone());
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            let ids = devices.iter().map(|d| d.id.clone()).collect();
+            let caps = crate::coreaudio_exclusive::capabilities(ids);
+            for device in &mut devices {
+                device.capabilities = caps
+                    .iter()
+                    .find(|(id, _)| *id == device.id)
+                    .map(|(_, c)| c.clone());
+            }
+        }
         Ok(devices)
     }
 
@@ -67,7 +81,9 @@ impl AudioSink for PlatformSink {
             OutputMode::Exclusive => crate::wasapi_exclusive::open(request),
             #[cfg(target_os = "linux")]
             OutputMode::Exclusive => crate::alsa_exclusive::open(request),
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(target_os = "macos")]
+            OutputMode::Exclusive => crate::coreaudio_exclusive::open(request),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             OutputMode::Exclusive => Err(SinkError::ExclusiveUnavailable(
                 "exclusive output is not built for this platform yet".into(),
             )),

@@ -26,3 +26,10 @@ windows = { version = "0.62", features = ["Win32_System_Threading"] }
 # ALSA `hw:` direct access for exclusive mode (the same crate cpal uses).
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa = "0.11"
+
+# CoreAudio hog mode and physical formats for exclusive mode (the same crates
+# cpal uses on macOS).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-audio = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-core-foundation = "0.3"
