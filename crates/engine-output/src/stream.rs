@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::callback::OutputCallback;
-use crate::StreamFormat;
+use crate::{StreamDetail, StreamFormat};
 
 /// State shared between the player thread (producer side) and the pull side.
 /// Plain atomics only, so the pull side never blocks.
@@ -44,6 +44,7 @@ pub struct OutputStream {
     shared: Arc<Shared>,
     format: StreamFormat,
     device_latency: Duration,
+    detail: StreamDetail,
     /// Keeps the platform stream (or the null drain thread) alive; dropping
     /// the `OutputStream` stops it.
     _keepalive: Option<Box<dyn Any>>,
@@ -62,6 +63,7 @@ pub fn new_stream(format: StreamFormat, buffer: Duration) -> (OutputStream, Outp
         shared,
         format,
         device_latency: Duration::ZERO,
+        detail: StreamDetail::default(),
         _keepalive: None,
     };
     (stream, callback)
@@ -80,6 +82,15 @@ impl OutputStream {
 
     pub fn format(&self) -> StreamFormat {
         self.format
+    }
+
+    /// Which device and mode this is, and the bit depth it runs.
+    pub fn detail(&self) -> &StreamDetail {
+        &self.detail
+    }
+
+    pub fn set_detail(&mut self, detail: StreamDetail) {
+        self.detail = detail;
     }
 
     /// Queue interleaved samples. Never blocks: returns how many were taken

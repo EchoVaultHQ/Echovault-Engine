@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use echovault_core::decoder::Decoder;
 use echovault_core::Engine;
-use echovault_output::negotiate::{choose, FormatRange};
+use echovault_output::negotiate::{choose, ExclusiveFormat, FormatRange};
 use echovault_output::{
     new_stream, AudioSink, DeviceDesc, NullSink, OutputStream, Pace, SinkError, StreamFormat,
 };
-use echovault_protocol::{Command, ErrorCode, Event, Request};
+use echovault_protocol::{Command, ErrorCode, Event, OutputInfo, OutputMode, Request};
 
 fn fixture(name: &str) -> String {
     let p: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -44,6 +44,7 @@ impl AudioSink for CaptureSink {
             id: "capture".into(),
             name: "Capture".into(),
             is_default: true,
+            capabilities: None,
         }])
     }
 
@@ -82,6 +83,9 @@ struct Harness {
     engine: Engine,
     events: Receiver<Event>,
     next_id: u64,
+    /// `output_info` events, set aside so the ordering checks elsewhere can
+    /// stay strict about the rest.
+    infos: std::cell::RefCell<Vec<OutputInfo>>,
 }
 
 impl Harness {
@@ -92,6 +96,7 @@ impl Harness {
             engine,
             events,
             next_id: 0,
+            infos: Default::default(),
         }
     }
 
@@ -110,9 +115,25 @@ impl Harness {
     }
 
     fn next(&self) -> Event {
-        self.events
-            .recv_timeout(Duration::from_secs(5))
-            .expect("timed out waiting for an event")
+        loop {
+            let e = self
+                .events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for an event");
+            match e {
+                Event::OutputInfo(info) => self.infos.borrow_mut().push(info),
+                other => return other,
+            }
+        }
+    }
+
+    /// The most recent `output_info` seen so far.
+    fn last_info(&self) -> OutputInfo {
+        self.infos
+            .borrow()
+            .last()
+            .cloned()
+            .expect("no output_info was sent")
     }
 
     /// Everything up to and including the first event matching `stop`.
@@ -725,6 +746,7 @@ impl AudioSink for GapSink {
             id: "gap".into(),
             name: "Gap".into(),
             is_default: true,
+            capabilities: None,
         }])
     }
 
@@ -1619,4 +1641,192 @@ fn set_next_takes_supplied_values_too() {
         -12.0,
         "the queued track's supplied gain",
     );
+}
+
+fn exclusive_dac() -> Vec<ExclusiveFormat> {
+    dac_with_channels(&[1, 2])
+}
+
+fn dac_with_channels(channels: &[u16]) -> Vec<ExclusiveFormat> {
+    let mut v = Vec::new();
+    for rate in [44_100, 48_000, 88_200, 96_000, 192_000] {
+        for bits in [16, 24, 32] {
+            for &channels in channels {
+                v.push(ExclusiveFormat {
+                    sample_rate: rate,
+                    channels,
+                    bits,
+                });
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn shared_mode_reports_what_the_device_runs() {
+    let mut h = Harness::unpaced();
+    h.load("sine_16_44100.flac");
+    let info = h.last_info();
+    assert_eq!(info.mode, OutputMode::Shared);
+    assert_eq!((info.sample_rate, info.channels), (44_100, 1));
+    assert!(!info.converting);
+    assert_eq!(info.fallback_reason, None);
+}
+
+#[test]
+fn exclusive_opens_at_the_files_own_rate_and_depth() {
+    let mut h = Harness::with_sink(|| {
+        Box::new(NullSink::new(Pace::Unpaced).with_exclusive(exclusive_dac()))
+    });
+    let id = h.send(Command::SetOutput {
+        device: None,
+        mode: OutputMode::Exclusive,
+    });
+    h.expect_ack(id);
+    // A 24-bit 96 kHz file.
+    h.load("sine_24_96000.flac");
+    let info = h.last_info();
+    assert_eq!(info.mode, OutputMode::Exclusive);
+    assert_eq!((info.sample_rate, info.bit_depth), (96_000, 24));
+    assert!(!info.float);
+    assert!(!info.converting, "{info:?}");
+    assert_eq!(info.fallback_reason, None);
+
+    // The next file needs another rate: the stream is reopened for it.
+    h.load("sine_16_44100.flac");
+    let info = h.last_info();
+    assert_eq!((info.sample_rate, info.bit_depth), (44_100, 16));
+    assert!(!info.converting, "{info:?}");
+}
+
+#[test]
+fn exclusive_on_a_stereo_only_device_remixes_a_mono_file_and_says_so() {
+    let mut h = Harness::with_sink(|| {
+        Box::new(NullSink::new(Pace::Unpaced).with_exclusive(dac_with_channels(&[2])))
+    });
+    let id = h.send(Command::SetOutput {
+        device: None,
+        mode: OutputMode::Exclusive,
+    });
+    h.expect_ack(id);
+    h.load("sine_16_44100.flac");
+    let info = h.last_info();
+    assert_eq!(info.mode, OutputMode::Exclusive);
+    assert_eq!((info.sample_rate, info.channels), (44_100, 2));
+    assert!(info.converting, "{info:?}");
+}
+
+#[test]
+fn exclusive_that_is_refused_falls_back_to_shared_and_says_why() {
+    let mut h = Harness::with_sink(|| {
+        Box::new(
+            NullSink::new(Pace::Unpaced)
+                .with_exclusive(exclusive_dac())
+                .held_by_another_program(),
+        )
+    });
+    let id = h.send(Command::SetOutput {
+        device: None,
+        mode: OutputMode::Exclusive,
+    });
+    h.expect_ack(id);
+    h.load("sine_24_48000.flac");
+    let info = h.last_info();
+    assert_eq!(info.mode, OutputMode::Shared);
+    assert!(
+        info.fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("in use"),
+        "{info:?}"
+    );
+    // And it plays.
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    h.until(|e| *e == Event::Ended);
+}
+
+#[test]
+fn a_device_without_an_exclusive_mode_falls_back_too() {
+    let mut h = Harness::unpaced();
+    h.send(Command::SetOutput {
+        device: None,
+        mode: OutputMode::Exclusive,
+    });
+    h.next();
+    h.load("sine_16_44100.flac");
+    let info = h.last_info();
+    assert_eq!(info.mode, OutputMode::Shared);
+    assert!(info.fallback_reason.is_some());
+}
+
+#[test]
+fn switching_mode_with_a_track_loaded_reopens_and_keeps_the_position() {
+    let mut h = Harness::with_sink(|| {
+        Box::new(NullSink::new(Pace::Unpaced).with_exclusive(exclusive_dac()))
+    });
+    h.load("sine_24_48000.flac");
+    assert_eq!(h.last_info().mode, OutputMode::Shared);
+    let id = h.send(Command::SetOutput {
+        device: None,
+        mode: OutputMode::Exclusive,
+    });
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+    let info = h.last_info();
+    assert_eq!(info.mode, OutputMode::Exclusive);
+    assert_eq!((info.sample_rate, info.bit_depth), (48_000, 24));
+    // Back to shared.
+    let id = h.send(Command::SetOutput {
+        device: None,
+        mode: OutputMode::Shared,
+    });
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+    assert_eq!(h.last_info().mode, OutputMode::Shared);
+    // The track still plays to the end.
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    h.until(|e| *e == Event::Ended);
+}
+
+#[test]
+fn set_output_with_no_track_does_not_leave_a_stale_stream() {
+    let mut h = Harness::with_sink(|| {
+        Box::new(NullSink::new(Pace::Unpaced).with_exclusive(exclusive_dac()))
+    });
+    h.load("sine_24_48000.flac");
+    h.send(Command::Stop);
+    // A failed load leaves nothing loaded but the old stream open.
+    h.send(Command::Load {
+        path: fixture("missing.flac"),
+        replay_gain: None,
+    });
+    h.until(|e| matches!(e, Event::Error { .. }));
+    let id = h.send(Command::SetOutput {
+        device: None,
+        mode: OutputMode::Exclusive,
+    });
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+    // Same format as before; it must still reopen, in the new mode.
+    h.load("sine_24_48000.flac");
+    assert_eq!(h.last_info().mode, OutputMode::Exclusive);
+}
+
+#[test]
+fn list_devices_carries_exclusive_capabilities() {
+    let mut h = Harness::with_sink(|| {
+        Box::new(NullSink::new(Pace::Unpaced).with_exclusive(exclusive_dac()))
+    });
+    h.send(Command::ListDevices);
+    let Event::Devices { devices } = h.next() else {
+        panic!("expected devices")
+    };
+    let caps = devices[0].capabilities.clone().expect("capabilities");
+    assert!(caps.exclusive);
+    assert_eq!(
+        caps.sample_rates,
+        vec![44_100, 48_000, 88_200, 96_000, 192_000]
+    );
+    assert_eq!(caps.bit_depths, vec![16, 24, 32]);
+    assert_eq!(caps.max_channels, 2);
 }

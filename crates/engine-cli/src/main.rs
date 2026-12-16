@@ -6,8 +6,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use echovault_core::{Engine, ENGINE_VERSION};
-use echovault_output::cpal_sink::CpalSink;
-use echovault_output::{AudioSink, NullSink, Pace};
+use echovault_output::{AudioSink, NullSink, Pace, PlatformSink};
 use echovault_protocol::{ErrorCode, Event, Request};
 
 const USAGE: &str = "\
@@ -61,7 +60,7 @@ fn make_sink(null_output: bool) -> Box<dyn AudioSink> {
     if null_output {
         Box::new(NullSink::new(Pace::Realtime))
     } else {
-        Box::new(CpalSink::new())
+        Box::new(PlatformSink::new())
     }
 }
 

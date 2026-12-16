@@ -10,7 +10,8 @@ use cpal::{Device, FromSample, SampleFormat, SizedSample, StreamConfig};
 
 use crate::negotiate::{choose, FormatRange};
 use crate::{
-    new_stream, AudioSink, DeviceDesc, OutputCallback, OutputStream, SinkError, StreamFormat,
+    new_stream, AudioSink, DeviceDesc, OutputCallback, OutputStream, SinkError, StreamDetail,
+    StreamFormat,
 };
 
 /// Samples converted per pass in the callback. Larger device buffers are
@@ -151,6 +152,7 @@ impl AudioSink for CpalSink {
                 is_default: default_id.as_deref() == Some(id.as_str()),
                 id,
                 name,
+                capabilities: None,
             });
         }
         Ok(out)
@@ -184,6 +186,21 @@ impl AudioSink for CpalSink {
             ));
         }
         stream.keep_alive(Box::new(cpal_stream));
+        let (bit_depth, float) = match sample_format {
+            SampleFormat::F32 => (32, true),
+            SampleFormat::I32 => (32, false),
+            _ => (16, false),
+        };
+        stream.set_detail(StreamDetail {
+            device: device.id().ok().map(|id| id.to_string()),
+            device_name: device
+                .description()
+                .map(|d| d.name().to_string())
+                .unwrap_or_default(),
+            bit_depth,
+            float,
+            ..StreamDetail::default()
+        });
         Ok(stream)
     }
 }

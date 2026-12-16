@@ -16,3 +16,7 @@ cpal = ["dep:cpal"]
 [dependencies]
 rtrb = "0.4"
 cpal = { version = "0.18", optional = true }
+
+# WASAPI exclusive mode (cpal's backend is shared only).
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28"

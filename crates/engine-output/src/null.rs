@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::negotiate::{choose, FormatRange};
+use crate::negotiate::{choose, choose_exclusive, ExclusiveFormat, FormatRange};
 use crate::{
-    new_stream, AudioSink, DeviceDesc, OutputCallback, OutputStream, SinkError, StreamFormat,
+    new_stream, AudioSink, DeviceCapabilities, DeviceDesc, OpenRequest, OutputCallback, OutputMode,
+    OutputStream, SinkError, StreamDetail, StreamFormat,
 };
 
 pub const NULL_DEVICE_ID: &str = "null";
@@ -26,6 +27,10 @@ pub struct NullSink {
     /// `None` accepts any format as is, like an ideal device.
     ranges: Option<Vec<FormatRange>>,
     default_format: Option<StreamFormat>,
+    /// What the pretend device accepts exclusively; `None` has no such mode.
+    exclusive: Option<Vec<ExclusiveFormat>>,
+    /// Pretend another program holds the device, so exclusive is refused.
+    held: bool,
 }
 
 impl NullSink {
@@ -34,7 +39,22 @@ impl NullSink {
             pace,
             ranges: None,
             default_format: None,
+            exclusive: None,
+            held: false,
         }
+    }
+
+    /// Make this a device with an exclusive mode that takes `formats`. For
+    /// testing the player's exclusive handling without a driver.
+    pub fn with_exclusive(mut self, formats: Vec<ExclusiveFormat>) -> Self {
+        self.exclusive = Some(formats);
+        self
+    }
+
+    /// Refuse exclusive access, as when another program holds the device.
+    pub fn held_by_another_program(mut self) -> Self {
+        self.held = true;
+        self
     }
 
     /// Behave like a device that only takes `ranges`, with `default_format`
@@ -44,6 +64,8 @@ impl NullSink {
             pace,
             ranges: Some(ranges),
             default_format: Some(default_format),
+            exclusive: None,
+            held: false,
         }
     }
 }
@@ -94,7 +116,56 @@ impl AudioSink for NullSink {
             id: NULL_DEVICE_ID.into(),
             name: "Null output".into(),
             is_default: true,
+            capabilities: self.exclusive.as_ref().map(|formats| {
+                let mut rates: Vec<u32> = formats.iter().map(|f| f.sample_rate).collect();
+                rates.sort_unstable();
+                rates.dedup();
+                let mut depths: Vec<u16> = formats.iter().map(|f| f.bits).collect();
+                depths.sort_unstable();
+                depths.dedup();
+                DeviceCapabilities {
+                    exclusive: !self.held,
+                    sample_rates: rates,
+                    bit_depths: depths,
+                    max_channels: formats.iter().map(|f| f.channels).max().unwrap_or(0),
+                }
+            }),
         }])
+    }
+
+    fn open_output(&mut self, request: &OpenRequest<'_>) -> Result<OutputStream, SinkError> {
+        if request.mode == OutputMode::Shared {
+            return self.open(request.format, request.device);
+        }
+        match request.device {
+            None | Some(NULL_DEVICE_ID) => {}
+            Some(other) => return Err(SinkError::DeviceNotFound(other.to_string())),
+        }
+        let Some(offered) = &self.exclusive else {
+            return Err(SinkError::ExclusiveUnavailable(
+                "the null device has no exclusive mode".into(),
+            ));
+        };
+        if self.held {
+            return Err(SinkError::ExclusiveUnavailable(
+                "the device is in use by another program".into(),
+            ));
+        }
+        let chosen = choose_exclusive(request.format, request.bit_depth, offered)
+            .ok_or_else(|| SinkError::ExclusiveUnavailable("no format on offer".into()))?;
+        let mut stream = self.start(StreamFormat {
+            sample_rate: chosen.sample_rate,
+            channels: chosen.channels,
+        })?;
+        stream.set_detail(StreamDetail {
+            device: Some(NULL_DEVICE_ID.into()),
+            device_name: "Null output".into(),
+            mode: OutputMode::Exclusive,
+            bit_depth: chosen.bits,
+            float: false,
+            fallback_reason: None,
+        });
+        Ok(stream)
     }
 
     fn open(
@@ -116,6 +187,19 @@ impl AudioSink for NullSink {
                     .1
             }
         };
+        let mut stream = self.start(format)?;
+        stream.set_detail(StreamDetail {
+            device: Some(NULL_DEVICE_ID.into()),
+            device_name: "Null output".into(),
+            ..StreamDetail::default()
+        });
+        Ok(stream)
+    }
+}
+
+impl NullSink {
+    /// Open the drain thread for `format`.
+    fn start(&self, format: StreamFormat) -> Result<OutputStream, SinkError> {
         let (mut stream, callback) = new_stream(format, Duration::from_millis(500));
         let stop = Arc::new(AtomicBool::new(false));
         let pace = self.pace;
