@@ -22,3 +22,7 @@ cpal = { version = "0.18", optional = true }
 wasapi = "0.28"
 # MMCSS ("Pro Audio") scheduling for the device loop.
 windows = { version = "0.62", features = ["Win32_System_Threading"] }
+
+# ALSA `hw:` direct access for exclusive mode (the same crate cpal uses).
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.11"
