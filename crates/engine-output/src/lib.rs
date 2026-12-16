@@ -17,6 +17,8 @@ mod stream;
 
 #[cfg(target_os = "linux")]
 mod alsa_exclusive;
+#[cfg(target_os = "macos")]
+mod coreaudio_exclusive;
 #[cfg(feature = "cpal")]
 pub mod cpal_sink;
 #[cfg(feature = "cpal")]
