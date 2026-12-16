@@ -49,6 +49,23 @@ impl AudioSink for CaptureSink {
         }])
     }
 
+    fn open_output(
+        &mut self,
+        request: &echovault_output::OpenRequest<'_>,
+    ) -> Result<OutputStream, SinkError> {
+        let mut stream = self.open(request.format, request.device)?;
+        if request.mode == echovault_output::OutputMode::Exclusive {
+            // Pretend to be a 24-bit exclusive device that takes any rate.
+            stream.set_detail(echovault_output::StreamDetail {
+                mode: echovault_output::OutputMode::Exclusive,
+                bit_depth: 24,
+                float: false,
+                ..Default::default()
+            });
+        }
+        Ok(stream)
+    }
+
     fn open(&mut self, format: StreamFormat, _: Option<&str>) -> Result<OutputStream, SinkError> {
         let format = match &self.restricted {
             None => format,
@@ -93,6 +110,20 @@ impl Harness {
     fn with_sink(factory: impl FnOnce() -> Box<dyn AudioSink> + Send + 'static) -> Self {
         let (tx, events) = mpsc::channel();
         let engine = Engine::new(Box::new(factory), tx);
+        Harness {
+            engine,
+            events,
+            next_id: 0,
+            infos: Default::default(),
+        }
+    }
+
+    fn with_sink_idle(
+        idle: Duration,
+        factory: impl FnOnce() -> Box<dyn AudioSink> + Send + 'static,
+    ) -> Self {
+        let (tx, events) = mpsc::channel();
+        let engine = Engine::with_idle_release(Box::new(factory), tx, idle);
         Harness {
             engine,
             events,
@@ -1683,6 +1714,7 @@ fn exclusive_opens_at_the_files_own_rate_and_depth() {
     let id = h.send(Command::SetOutput {
         device: None,
         mode: OutputMode::Exclusive,
+        bit_perfect: false,
     });
     h.expect_ack(id);
     // A 24-bit 96 kHz file.
@@ -1709,6 +1741,7 @@ fn exclusive_on_a_stereo_only_device_remixes_a_mono_file_and_says_so() {
     let id = h.send(Command::SetOutput {
         device: None,
         mode: OutputMode::Exclusive,
+        bit_perfect: false,
     });
     h.expect_ack(id);
     h.load("sine_16_44100.flac");
@@ -1730,6 +1763,7 @@ fn exclusive_that_is_refused_falls_back_to_shared_and_says_why() {
     let id = h.send(Command::SetOutput {
         device: None,
         mode: OutputMode::Exclusive,
+        bit_perfect: false,
     });
     h.expect_ack(id);
     h.load("sine_24_48000.flac");
@@ -1754,6 +1788,7 @@ fn a_device_without_an_exclusive_mode_falls_back_too() {
     h.send(Command::SetOutput {
         device: None,
         mode: OutputMode::Exclusive,
+        bit_perfect: false,
     });
     h.next();
     h.load("sine_16_44100.flac");
@@ -1772,6 +1807,7 @@ fn switching_mode_with_a_track_loaded_reopens_and_keeps_the_position() {
     let id = h.send(Command::SetOutput {
         device: None,
         mode: OutputMode::Exclusive,
+        bit_perfect: false,
     });
     h.until(|e| *e == Event::Ack { id: Some(id) });
     let info = h.last_info();
@@ -1781,6 +1817,7 @@ fn switching_mode_with_a_track_loaded_reopens_and_keeps_the_position() {
     let id = h.send(Command::SetOutput {
         device: None,
         mode: OutputMode::Shared,
+        bit_perfect: false,
     });
     h.until(|e| *e == Event::Ack { id: Some(id) });
     assert_eq!(h.last_info().mode, OutputMode::Shared);
@@ -1806,6 +1843,7 @@ fn set_output_with_no_track_does_not_leave_a_stale_stream() {
     let id = h.send(Command::SetOutput {
         device: None,
         mode: OutputMode::Exclusive,
+        bit_perfect: false,
     });
     h.until(|e| *e == Event::Ack { id: Some(id) });
     // Same format as before; it must still reopen, in the new mode.
@@ -1908,4 +1946,239 @@ fn a_device_that_cannot_be_reopened_stops_playback_with_an_error() {
         unreachable!()
     };
     assert_eq!(*code, ErrorCode::DeviceFailed);
+}
+
+fn bit_perfect_command(h: &mut Harness, mode: OutputMode, bit_perfect: bool) {
+    let id = h.send(Command::SetOutput {
+        device: None,
+        mode,
+        bit_perfect,
+    });
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+}
+
+/// Set a volume, an equaliser boost and ReplayGain that would all change the
+/// samples, then play and capture what reaches the device.
+fn play_with_dsp_on(h: &mut Harness, name: &str) {
+    let id = h.send(Command::SetVolume { volume: 0.3 });
+    h.expect_ack(id);
+    let id = h.send(Command::SetEq {
+        gains_db: vec![6.0; 10],
+    });
+    h.expect_ack(id);
+    let id = h.send(Command::SetReplayGain {
+        mode: echovault_protocol::ReplayGainMode::Track,
+        preamp_db: -3.0,
+    });
+    h.expect_ack(id);
+    let id = h.send(Command::Load {
+        path: fixture(name),
+        replay_gain: Some(echovault_protocol::ReplayGainValues {
+            track_gain_db: Some(-4.0),
+            ..Default::default()
+        }),
+    });
+    h.expect_ack(id);
+    h.until(|e| matches!(e, Event::TrackChanged { .. }));
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    h.until(|e| *e == Event::Ended);
+}
+
+#[test]
+fn bit_perfect_sends_the_decoded_samples_untouched_whatever_the_dsp_says() {
+    let (mut h, captured) = capture_harness();
+    bit_perfect_command(&mut h, OutputMode::Exclusive, true);
+    play_with_dsp_on(&mut h, "sine_24_48000.flac");
+    assert!(h.last_info().bit_perfect, "{:?}", h.last_info());
+    let want = decode_file("sine_24_48000.flac");
+    let got = captured.lock().unwrap();
+    assert!(*got == want, "samples differ from a direct decode");
+}
+
+#[test]
+fn without_bit_perfect_the_same_settings_change_the_samples() {
+    // The control for the test above: the DSP really is active otherwise.
+    let (mut h, captured) = capture_harness();
+    bit_perfect_command(&mut h, OutputMode::Exclusive, false);
+    play_with_dsp_on(&mut h, "sine_24_48000.flac");
+    assert!(!h.last_info().bit_perfect);
+    let want = decode_file("sine_24_48000.flac");
+    assert!(*captured.lock().unwrap() != want);
+}
+
+#[test]
+fn bit_perfect_is_refused_in_shared_mode_and_says_so() {
+    let (mut h, captured) = capture_harness();
+    bit_perfect_command(&mut h, OutputMode::Shared, true);
+    play_with_dsp_on(&mut h, "sine_24_48000.flac");
+    assert!(!h.last_info().bit_perfect);
+    let want = decode_file("sine_24_48000.flac");
+    assert!(
+        *captured.lock().unwrap() != want,
+        "DSP stays on in shared mode"
+    );
+}
+
+#[test]
+fn bit_perfect_is_not_claimed_when_the_device_is_shallower_than_the_file() {
+    // The capture sink pretends to be 24-bit; a 32-bit float WavPack is deeper.
+    let (mut h, _captured) = capture_harness();
+    bit_perfect_command(&mut h, OutputMode::Exclusive, true);
+    h.load("sine_float_44100.wv");
+    assert!(!h.last_info().bit_perfect, "{:?}", h.last_info());
+}
+
+#[test]
+fn bit_perfect_is_not_claimed_when_the_device_needs_conversion() {
+    let (mut h, _captured) = capture_harness_on(Some((
+        vec![FormatRange {
+            channels: 2,
+            min_rate: 48_000,
+            max_rate: 48_000,
+        }],
+        StreamFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+    )));
+    bit_perfect_command(&mut h, OutputMode::Exclusive, true);
+    h.load("sine_16_44100.flac");
+    let info = h.last_info();
+    assert!(info.converting && !info.bit_perfect, "{info:?}");
+}
+
+#[test]
+fn volume_comes_back_when_bit_perfect_is_switched_off() {
+    let (mut h, captured) = capture_harness();
+    let id = h.send(Command::SetVolume { volume: 0.5 });
+    h.expect_ack(id);
+    bit_perfect_command(&mut h, OutputMode::Exclusive, true);
+    h.load("sine_24_48000.flac");
+    bit_perfect_command(&mut h, OutputMode::Exclusive, false);
+    assert!(!h.last_info().bit_perfect);
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    h.until(|e| *e == Event::Ended);
+    let want = decode_file("sine_24_48000.flac");
+    let got = captured.lock().unwrap();
+    let ratio = got
+        .iter()
+        .zip(&want)
+        .find(|(_, w)| w.abs() > 0.05)
+        .map(|(g, w)| g / w)
+        .unwrap();
+    assert!(
+        (ratio - 0.125).abs() < 1e-3,
+        "volume 0.5 is gain 0.125, got {ratio}"
+    );
+}
+
+/// A pretend exclusive device that counts how many of its streams are open.
+struct CountingSink {
+    inner: NullSink,
+    open: Arc<std::sync::atomic::AtomicUsize>,
+    opened: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct CountOnDrop(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for CountOnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl AudioSink for CountingSink {
+    fn devices(&self) -> Result<Vec<DeviceDesc>, SinkError> {
+        self.inner.devices()
+    }
+
+    fn open(&mut self, f: StreamFormat, d: Option<&str>) -> Result<OutputStream, SinkError> {
+        self.inner.open(f, d)
+    }
+
+    fn open_output(
+        &mut self,
+        r: &echovault_output::OpenRequest<'_>,
+    ) -> Result<OutputStream, SinkError> {
+        let mut stream = self.inner.open_output(r)?;
+        self.open.fetch_add(1, Ordering::Relaxed);
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let counter = CountOnDrop(self.open.clone());
+        stream.keep_alive(Box::new(counter));
+        Ok(stream)
+    }
+}
+
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed out: {what}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_idle_exclusive_device_is_released_and_reopened_where_it_was() {
+    use std::sync::atomic::AtomicUsize;
+    let (open, opened) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (o, p) = (open.clone(), opened.clone());
+    let mut h = Harness::with_sink_idle(Duration::from_millis(300), move || {
+        Box::new(CountingSink {
+            inner: NullSink::new(Pace::Realtime).with_exclusive(exclusive_dac()),
+            open: o,
+            opened: p,
+        })
+    });
+    bit_perfect_command(&mut h, OutputMode::Exclusive, false);
+    h.load("sine_24_48000.flac");
+    assert_eq!(open.load(Ordering::Relaxed), 1);
+
+    // Play a bit, pause, and the device is let go after the idle time.
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    let paused_at = match h
+        .until(|e| matches!(e, Event::Position { position_ms, .. } if *position_ms >= 100))
+        .last()
+    {
+        Some(Event::Position { position_ms, .. }) => *position_ms,
+        _ => unreachable!(),
+    };
+    let id = h.send(Command::Pause);
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+    wait_until("the idle device is released", || {
+        open.load(Ordering::Relaxed) == 0
+    });
+
+    // Seeking nowhere in particular: play again reopens and finishes the track.
+    let id = h.send(Command::Play);
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+    assert_eq!(opened.load(Ordering::Relaxed), 2, "reopened once");
+    let events = h.until(|e| *e == Event::Ended);
+    let first = events.iter().find_map(|e| match e {
+        Event::Position { position_ms, .. } => Some(*position_ms),
+        _ => None,
+    });
+    if let Some(first) = first {
+        assert!(
+            first + 60 >= paused_at,
+            "resumed at {first} ms, paused at {paused_at} ms"
+        );
+    }
+}
+
+#[test]
+fn a_shared_device_is_never_released_when_idle() {
+    let mut h = Harness::with_sink_idle(Duration::from_millis(100), || {
+        Box::new(NullSink::new(Pace::Unpaced))
+    });
+    h.load("sine_16_44100.flac");
+    thread::sleep(Duration::from_millis(800));
+    h.send(Command::Seek { position_ms: 10 });
+    // No second output_info: the stream was never reopened.
+    h.next();
+    assert_eq!(h.infos.borrow().len(), 1);
 }
