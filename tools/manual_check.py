@@ -3,6 +3,7 @@
 "Manual testing" section and print a report to paste back.
 
 Standard library only. Part A uses --null-output and needs no sound card.
+Part D checks exclusive output.
 Part B plays the fixtures on the real default output device and (unless
 --no-listen) asks you whether you heard each one.
 
@@ -761,6 +762,217 @@ def part_transitions(exe, report, files, listen):
         eng.close()
 
 
+def open_info(eng, mode, file, device=None, bit_perfect=False):
+    """set_output, load `file`, and return the output_info the load produced."""
+    eng.drain()
+    start = len(eng.seen)
+    fields = {"mode": mode}
+    if device:
+        fields["device"] = device
+    if bit_perfect:
+        fields["bit_perfect"] = True
+    r = eng.request("set_output", **fields)
+    expect(r and r["event"] == "ack", f"set_output: {r}")
+    r = eng.request("load", path=fixture(file))
+    expect(r and r["event"] == "ack", f"load: {r}")
+    infos = [e for e in eng.seen[start:] if e.get("event") == "output_info"]
+    expect(infos, "no output_info event")
+    return infos[-1]
+
+
+def describe(info):
+    depth = f"{info['bit_depth']}-bit" + (" float" if info.get("float") else "")
+    text = f"{info['mode']} {info['sample_rate']} Hz x{info['channels']} {depth}"
+    if info.get("converting"):
+        text += ", converting"
+    if info.get("bit_perfect"):
+        text += ", bit-perfect"
+    if info.get("fallback_reason"):
+        text += f", fallback: {info['fallback_reason']}"
+    return text
+
+
+def finish(eng, timeout=8.0):
+    """Play the loaded track to its end."""
+    r = eng.request("play")
+    expect(r and r["event"] == "ack", f"play: {r}")
+    end = eng.wait(lambda e: e["event"] in ("ended", "error"), timeout)
+    expect(end and end["event"] == "ended", f"ended not reached (got {end})")
+
+
+def part_d(exe, report, listen):
+    print("\nPart D: exclusive output (a device that cannot do it falls back; the rest need one that can)")
+    eng = Engine(exe)
+    devices = []
+    try:
+        eng.wait(lambda e: e["event"] == "ready", 5)
+        eng.request("hello", protocol_version=1)
+        eng.request("set_volume", volume=0.5)
+
+        def list_dev():
+            eng.send("list_devices")
+            ev = eng.wait(lambda e: e["event"] == "devices", 5)
+            expect(ev, "no devices event")
+            devices.extend(ev["devices"])
+            for d in devices:
+                caps = d.get("capabilities")
+                expect(caps is None or isinstance(caps.get("exclusive"), bool), f"bad capabilities on {d['name']}")
+            able = [d for d in devices if (d.get("capabilities") or {}).get("exclusive")]
+            return "OK: " + "; ".join(
+                f"{d['name']}: " + (
+                    f"exclusive {d['capabilities']['sample_rates']} Hz, {d['capabilities']['bit_depths']} bit"
+                    if d in able else "no exclusive")
+                for d in devices)
+
+        check(report, "D1", "devices report what they accept exclusively", list_dev)
+        if not devices:
+            return
+        able = [d for d in devices if (d.get("capabilities") or {}).get("exclusive")]
+        plain = [d for d in devices if not (d.get("capabilities") or {}).get("exclusive")]
+
+        def shared():
+            info = open_info(eng, "shared", "sine_24_48000.flac")
+            expect(info["mode"] == "shared", f"mode {info['mode']}")
+            expect(not info.get("fallback_reason"), "a fallback reason without asking for exclusive")
+            expect(not info.get("bit_perfect"), "bit_perfect without asking")
+            finish(eng)
+            return "OK: " + describe(info)
+
+        check(report, "D2", "shared mode reports itself", shared)
+
+        def unknown():
+            eng.drain()
+            r = eng.request("set_output", device="no-such-device", mode="exclusive")
+            if r and r["event"] == "ack":
+                r = eng.request("load", path=fixture("sine_24_48000.flac"))
+            expect(r and r["event"] == "error" and r.get("code") == "device_failed", f"got {r}")
+
+        check(report, "D3", "set_output with an unknown device -> device_failed", unknown)
+        eng.request("set_output", mode="shared")
+
+        def fallback():
+            if not plain:
+                return "SKIP: every device here supports exclusive"
+            d = plain[0]
+            info = open_info(eng, "exclusive", "sine_24_48000.flac", device=d["id"])
+            expect(info["mode"] == "shared", f"expected a shared-mode fallback, got {info['mode']}")
+            expect(info.get("fallback_reason"), "no fallback_reason")
+            finish(eng)
+            return f"OK: {d['name']}: {describe(info)}"
+
+        check(report, "D4", "exclusive on a device that cannot do it falls back, with a reason", fallback)
+        if not able:
+            for ident, name in (("D5", "exclusive plays at the file's own rate"),
+                                ("D6", "a 96 kHz file plays at 96 kHz"),
+                                ("D7", "bit_perfect is reported honestly"),
+                                ("D8", "an idle exclusive device is released and play resumes"),
+                                ("D9", "a second engine cannot take a held device")):
+                check(report, ident, name, lambda: "SKIP: no device here supports exclusive")
+            return
+
+        def pick(rate):
+            for d in able:
+                if rate in d["capabilities"]["sample_rates"]:
+                    return d
+            return None
+
+        def own_rate():
+            d = pick(48000)
+            if not d:
+                return "SKIP: no exclusive device takes 48 kHz"
+            info = open_info(eng, "exclusive", "sine_24_48000.flac", device=d["id"])
+            expect(info["mode"] == "exclusive", f"got {describe(info)}")
+            expect(not info.get("fallback_reason"), f"fell back: {info.get('fallback_reason')}")
+            expect(info["sample_rate"] == 48000, f"device runs {info['sample_rate']} Hz")
+            expect(info["bit_depth"] >= 24, f"device runs {info['bit_depth']} bit for a 24-bit file")
+            finish(eng)
+            if listen:
+                eng.request("seek", position_ms=0)
+                heard = ask("Did you hear a clean tone through the exclusive device?")
+                if heard == "no":
+                    raise AssertionError("you did not hear a clean tone")
+            return f"OK: {d['name']}: {describe(info)}"
+
+        check(report, "D5", "exclusive plays at the file's own rate and depth", own_rate)
+
+        def hires():
+            d = pick(96000)
+            if not d:
+                return "SKIP: no exclusive device takes 96 kHz"
+            info = open_info(eng, "exclusive", "sine_24_96000.flac", device=d["id"])
+            expect(info["mode"] == "exclusive" and info["sample_rate"] == 96000, f"got {describe(info)}")
+            finish(eng)
+            return f"OK: {d['name']}: {describe(info)}"
+
+        check(report, "D6", "a 96 kHz file plays at 96 kHz", hires)
+
+        def bitperfect():
+            # A stereo file, so the only reason to convert is the device.
+            for d in able:
+                for rate, name in ((44100, "stereo_16_44100.flac"), (48000, "stereo_48000.opus")):
+                    if rate in d["capabilities"]["sample_rates"]:
+                        info = open_info(eng, "exclusive", name, device=d["id"], bit_perfect=True)
+                        expect(info["mode"] == "exclusive", f"got {describe(info)}")
+                        expect(info["sample_rate"] == rate, f"device runs {info['sample_rate']} Hz")
+                        if info.get("converting"):
+                            expect(not info.get("bit_perfect"), "bit_perfect claimed while converting")
+                        else:
+                            expect(info.get("bit_perfect") is True, "not converting, yet bit_perfect not reported")
+                        finish(eng)
+                        return f"OK: {d['name']}: {describe(info)}"
+            return "SKIP: no exclusive device takes 44.1 or 48 kHz"
+
+        check(report, "D7", "bit_perfect is reported honestly", bitperfect)
+
+        def idle():
+            d = pick(48000)
+            if not d:
+                return "SKIP: no exclusive device takes 48 kHz"
+            info = open_info(eng, "exclusive", "sine_24_48000.flac", device=d["id"])
+            expect(info["mode"] == "exclusive", f"got {describe(info)}")
+            print("      waiting 13 s with the device idle...")
+            time.sleep(13)
+            eng.drain()
+            finish(eng)
+            return f"OK: {d['name']}: played to the end after 13 s idle"
+
+        check(report, "D8", "an idle exclusive device is released and play resumes", idle)
+
+        def held():
+            d = pick(48000)
+            if not d:
+                return "SKIP: no exclusive device takes 48 kHz"
+            info = open_info(eng, "exclusive", "sine_24_48000.flac", device=d["id"])
+            expect(info["mode"] == "exclusive", f"first engine got {describe(info)}")
+            second = Engine(exe)
+            try:
+                second.wait(lambda e: e["event"] == "ready", 5)
+                second.request("hello", protocol_version=1)
+                second.drain()
+                mark = len(second.seen)
+                second.request("set_output", device=d["id"], mode="exclusive")
+                r = second.request("load", path=fixture("sine_24_48000.flac"))
+                infos = [e for e in second.seen[mark:] if e.get("event") == "output_info"]
+                if r and r["event"] == "error":
+                    # Windows also refuses a shared open on a device held
+                    # exclusively, so there is nothing to fall back to.
+                    expect(r.get("code") == "device_failed", f"second engine got {r}")
+                    outcome = "refused: " + r["message"][:80]
+                else:
+                    expect(infos, "no output_info")
+                    other = infos[-1]
+                    expect(other["mode"] == "shared" and other.get("fallback_reason"),
+                           f"second engine got {describe(other)}")
+                    outcome = describe(other)
+            finally:
+                second.close()
+            return f"OK: {d['name']}: second engine {outcome}"
+
+        check(report, "D9", "a second engine cannot take a held device", held)
+    finally:
+        eng.close()
+
+
 def find_engine(given):
     if given:
         return pathlib.Path(given)
@@ -774,7 +986,7 @@ def find_engine(given):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", help="path to echovault-engine (default: target/release or target/debug)")
-    ap.add_argument("--part", choices=["a", "b", "all"], default="all")
+    ap.add_argument("--part", choices=["a", "b", "d", "all"], default="all")
     ap.add_argument("--transitions", action="store_true",
                     help="with two or more --file, also play the end of each song joined to the next (gapless)")
     ap.add_argument("--file", action="append", default=[], metavar="PATH",
@@ -798,6 +1010,9 @@ def main():
         part_a(exe, report)
     if args.part in ("b", "all"):
         part_b(exe, report, listen=not args.no_listen and sys.stdin.isatty())
+
+    if args.part in ("d", "all"):
+        part_d(exe, report, listen=not args.no_listen and sys.stdin.isatty())
 
     if args.file:
         listen = not args.no_listen and sys.stdin.isatty()
