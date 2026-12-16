@@ -15,6 +15,8 @@ mod null;
 pub mod pack;
 mod stream;
 
+#[cfg(target_os = "linux")]
+mod alsa_exclusive;
 #[cfg(feature = "cpal")]
 pub mod cpal_sink;
 #[cfg(feature = "cpal")]

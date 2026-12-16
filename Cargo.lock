@@ -333,6 +333,7 @@ dependencies = [
 name = "echovault-output"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "alsa",
  "cpal",
  "rtrb",
  "wasapi",

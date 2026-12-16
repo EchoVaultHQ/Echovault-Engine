@@ -38,6 +38,17 @@ impl AudioSink for PlatformSink {
                     .map(|(_, c)| c.clone());
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            let ids = devices.iter().map(|d| d.id.clone()).collect();
+            let caps = crate::alsa_exclusive::capabilities(ids);
+            for device in &mut devices {
+                device.capabilities = caps
+                    .iter()
+                    .find(|(id, _)| *id == device.id)
+                    .map(|(_, c)| c.clone());
+            }
+        }
         Ok(devices)
     }
 
@@ -54,7 +65,9 @@ impl AudioSink for PlatformSink {
             OutputMode::Shared => self.shared.open(request.format, request.device),
             #[cfg(windows)]
             OutputMode::Exclusive => crate::wasapi_exclusive::open(request),
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            OutputMode::Exclusive => crate::alsa_exclusive::open(request),
+            #[cfg(not(any(windows, target_os = "linux")))]
             OutputMode::Exclusive => Err(SinkError::ExclusiveUnavailable(
                 "exclusive output is not built for this platform yet".into(),
             )),

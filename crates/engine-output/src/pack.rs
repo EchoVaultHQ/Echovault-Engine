@@ -16,6 +16,9 @@ pub enum PackFormat {
     I24Packed,
     /// 24-bit integer left-justified in a 32-bit container (low byte zero).
     I24In32,
+    /// 24-bit integer in the low three bytes of a 32-bit container, sign
+    /// extended (ALSA's `S24_LE`).
+    I24Low32,
     /// 32-bit integer.
     I32,
 }
@@ -26,7 +29,7 @@ impl PackFormat {
         match self {
             PackFormat::I16 => 2,
             PackFormat::I24Packed => 3,
-            PackFormat::I24In32 | PackFormat::I32 => 4,
+            PackFormat::I24In32 | PackFormat::I24Low32 | PackFormat::I32 => 4,
         }
     }
 
@@ -34,7 +37,7 @@ impl PackFormat {
     pub fn bits(self) -> u16 {
         match self {
             PackFormat::I16 => 16,
-            PackFormat::I24Packed | PackFormat::I24In32 => 24,
+            PackFormat::I24Packed | PackFormat::I24In32 | PackFormat::I24Low32 => 24,
             PackFormat::I32 => 32,
         }
     }
@@ -94,6 +97,7 @@ impl Packer {
                 PackFormat::I16 => out.copy_from_slice(&(v as i16).to_le_bytes()),
                 PackFormat::I24Packed => out.copy_from_slice(&(v as i32).to_le_bytes()[..3]),
                 PackFormat::I24In32 => out.copy_from_slice(&((v as i32) << 8).to_le_bytes()),
+                PackFormat::I24Low32 => out.copy_from_slice(&(v as i32).to_le_bytes()),
                 PackFormat::I32 => out.copy_from_slice(&(v as i32).to_le_bytes()),
             }
         }
@@ -153,6 +157,14 @@ mod tests {
             })
             .collect();
         assert_eq!(back, ints, "24 in 32");
+
+        // ALSA's S24_LE: the value itself, sign extended, in 32 bits.
+        let low = pack(PackFormat::I24Low32, false, &src);
+        let back: Vec<i32> = low
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        assert_eq!(back, ints, "24 in the low bytes of 32");
     }
 
     #[test]

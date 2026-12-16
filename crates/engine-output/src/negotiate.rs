@@ -76,6 +76,15 @@ pub fn choose(
     ))
 }
 
+/// The ALSA PCM name to open exclusively for a cpal device id, or `None` when
+/// the id is not a direct hardware device. Only `hw:` talks to the card with
+/// no mixing or conversion; `default`, `pipewire`, `pulse`, `plughw:`, `front:`
+/// and the rest go through a plugin, so they are shared mode only.
+pub fn alsa_hw_name(device_id: &str) -> Option<&str> {
+    let name = device_id.strip_prefix("alsa:").unwrap_or(device_id);
+    name.starts_with("hw:").then_some(name)
+}
+
 /// One format an exclusive-mode device accepts. `bits` is the bit depth of
 /// the samples (16, 24 or 32 integer); how it is packed is the sink's concern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +181,26 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn only_direct_hardware_names_can_be_opened_exclusively() {
+        assert_eq!(
+            alsa_hw_name("alsa:hw:CARD=PCH,DEV=0"),
+            Some("hw:CARD=PCH,DEV=0")
+        );
+        assert_eq!(alsa_hw_name("hw:0,0"), Some("hw:0,0"));
+        for shared_only in [
+            "alsa:default",
+            "alsa:pipewire",
+            "alsa:pulse",
+            "alsa:plughw:CARD=PCH,DEV=0",
+            "alsa:front:CARD=PCH,DEV=0",
+            "alsa:sysdefault:CARD=PCH",
+            "wasapi:{0.0.0.00000000}.{abc}",
+        ] {
+            assert_eq!(alsa_hw_name(shared_only), None, "{shared_only}");
+        }
     }
 
     #[test]
