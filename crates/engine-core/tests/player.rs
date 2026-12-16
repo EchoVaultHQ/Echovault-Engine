@@ -13,7 +13,8 @@ use echovault_core::decoder::Decoder;
 use echovault_core::Engine;
 use echovault_output::negotiate::{choose, ExclusiveFormat, FormatRange};
 use echovault_output::{
-    new_stream, AudioSink, DeviceDesc, NullSink, OutputStream, Pace, SinkError, StreamFormat,
+    new_stream, AudioSink, DeviceDesc, FailureFlag, NullSink, OutputStream, Pace, SinkError,
+    StreamFormat,
 };
 use echovault_protocol::{Command, ErrorCode, Event, OutputInfo, OutputMode, Request};
 
@@ -1829,4 +1830,82 @@ fn list_devices_carries_exclusive_capabilities() {
     );
     assert_eq!(caps.bit_depths, vec![16, 24, 32]);
     assert_eq!(caps.max_channels, 2);
+}
+
+/// A sink that hands the test the failure flag of every stream it opens, and
+/// can be told to refuse the next open.
+struct FragileSink {
+    inner: NullSink,
+    flags: Arc<Mutex<Vec<FailureFlag>>>,
+    refuse_next: Arc<AtomicBool>,
+}
+
+impl AudioSink for FragileSink {
+    fn devices(&self) -> Result<Vec<DeviceDesc>, SinkError> {
+        self.inner.devices()
+    }
+
+    fn open(
+        &mut self,
+        format: StreamFormat,
+        device: Option<&str>,
+    ) -> Result<OutputStream, SinkError> {
+        if self.refuse_next.swap(false, Ordering::Relaxed) {
+            return Err(SinkError::Backend("device is gone".into()));
+        }
+        let stream = self.inner.open(format, device)?;
+        self.flags.lock().unwrap().push(stream.failure_flag());
+        Ok(stream)
+    }
+}
+
+fn fragile_harness() -> (Harness, Arc<Mutex<Vec<FailureFlag>>>, Arc<AtomicBool>) {
+    let flags = Arc::new(Mutex::new(Vec::new()));
+    let refuse = Arc::new(AtomicBool::new(false));
+    let (f, r) = (flags.clone(), refuse.clone());
+    let h = Harness::with_sink(move || {
+        Box::new(FragileSink {
+            inner: NullSink::new(Pace::Realtime),
+            flags: f,
+            refuse_next: r,
+        })
+    });
+    (h, flags, refuse)
+}
+
+#[test]
+fn a_lost_device_is_reopened_and_playback_goes_on() {
+    let (mut h, flags, _) = fragile_harness();
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    // Let it play a little, then lose the device.
+    h.until(|e| matches!(e, Event::Position { position_ms, .. } if *position_ms >= 100));
+    flags.lock().unwrap()[0].set();
+
+    // A second open_output happens, so a second output_info arrives, and the
+    // track still plays to its end.
+    h.until(|e| *e == Event::Ended);
+    assert_eq!(
+        flags.lock().unwrap().len(),
+        2,
+        "the stream was reopened once"
+    );
+    assert!(h.infos.borrow().len() >= 2);
+}
+
+#[test]
+fn a_device_that_cannot_be_reopened_stops_playback_with_an_error() {
+    let (mut h, flags, refuse) = fragile_harness();
+    h.load("sine_16_44100.flac");
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    h.until(|e| matches!(e, Event::Position { .. }));
+    refuse.store(true, Ordering::Relaxed);
+    flags.lock().unwrap()[0].set();
+    let events = h.until(|e| matches!(e, Event::Error { .. }));
+    let Some(Event::Error { code, .. }) = events.last() else {
+        unreachable!()
+    };
+    assert_eq!(*code, ErrorCode::DeviceFailed);
 }

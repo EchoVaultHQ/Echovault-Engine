@@ -281,6 +281,8 @@ struct Player {
     events: Sender<Event>,
     last_position_at: Instant,
     reported_underruns: u64,
+    /// When the output was last recovered after a device loss.
+    last_recovery: Option<Instant>,
 }
 
 /// v^3 approximates perceived loudness so the slider feels even.
@@ -305,6 +307,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
         events,
         last_position_at: Instant::now(),
         reported_underruns: 0,
+        last_recovery: None,
     };
 
     loop {
@@ -326,6 +329,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>) {
                 return;
             }
         }
+        player.check_output();
         if player.state == State::Playing {
             player.tick();
         }
@@ -703,7 +707,16 @@ impl Player {
             self.stream = None;
         }
 
-        // Reopen on the new device and carry on from where we were.
+        if !self.reopen_current(id) {
+            return;
+        }
+        self.ack(id);
+    }
+
+    /// Reopen the output for the loaded track and carry on from where it was
+    /// (a new device or mode, or a device that was lost). Errors are reported
+    /// against `id`; returns false if the output could not be restored.
+    fn reopen_current(&mut self, id: Option<u64>) -> bool {
         if let Some(track) = self.track.as_ref() {
             let track_info = track.info.clone();
             let format = StreamFormat {
@@ -715,7 +728,7 @@ impl Player {
             if let Err(e) = self.open_stream(format, track_info.bit_depth) {
                 self.set_state(State::Stopped);
                 self.fail(id, ErrorCode::DeviceFailed, e.to_string());
-                return;
+                return false;
             }
             // The new device may run a different format: convert for it.
             let converter = self.make_converter(&track_info);
@@ -724,7 +737,7 @@ impl Player {
                 (Err(e), _) => {
                     self.set_state(State::Stopped);
                     self.fail(id, ErrorCode::DeviceFailed, e);
-                    return;
+                    return false;
                 }
                 _ => {}
             }
@@ -737,13 +750,44 @@ impl Player {
             }
             if let Err(e) = self.reposition(resume_at) {
                 self.fail(id, ErrorCode::DecodeFailed, e.to_string());
-                return;
+                return false;
             }
             if let Some(stream) = &self.stream {
                 stream.set_playing(self.state == State::Playing);
             }
         }
-        self.ack(id);
+        true
+    }
+
+    /// If the backend says the device is lost (unplugged, driver reset),
+    /// reopen on the same device, or on the default if it is gone.
+    fn check_output(&mut self) {
+        if !self.stream.as_ref().is_some_and(|s| s.has_failed()) {
+            return;
+        }
+        eprintln!("engine :: output device lost, reopening");
+        if self.track.is_none() {
+            self.stream = None;
+            return;
+        }
+        // A device that fails again at once is not coming back.
+        let too_soon = self
+            .last_recovery
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        self.last_recovery = Some(Instant::now());
+        if too_soon {
+            self.stream = None;
+            self.set_state(State::Stopped);
+            self.fail(
+                None,
+                ErrorCode::DeviceFailed,
+                "the output device keeps failing",
+            );
+            return;
+        }
+        // Exclusive mode may be refused now (another program took the device);
+        // open_stream then plays in shared mode and output_info says so.
+        self.reopen_current(None);
     }
 
     /// Position in frames: where the last seek landed plus what the device played.

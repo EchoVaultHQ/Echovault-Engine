@@ -22,6 +22,11 @@ impl OutputCallback {
         }
     }
 
+    /// A handle for reporting that the device behind this callback is lost.
+    pub fn failure_flag(&self) -> crate::FailureFlag {
+        crate::FailureFlag::new(self.shared.clone())
+    }
+
     /// Fill `out` (interleaved, a whole number of frames). Silence while
     /// paused or starved. Returns how many frames at the start of `out` are
     /// real audio; the rest is silence.

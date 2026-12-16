@@ -114,6 +114,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
+    let failed = callback.failure_flag();
     let mut scratch = vec![0.0f32; SCRATCH_SAMPLES - SCRATCH_SAMPLES % channels];
     device
         .build_output_stream(
@@ -127,7 +128,13 @@ where
                     }
                 }
             },
-            |err| eprintln!("engine :: output stream error: {err}"),
+            move |err| {
+                eprintln!("engine :: output stream error: {err}");
+                // The device was unplugged or switched off: the stream is dead.
+                if err.kind() == cpal::ErrorKind::DeviceNotAvailable {
+                    failed.set();
+                }
+            },
             None,
         )
         .map_err(backend)

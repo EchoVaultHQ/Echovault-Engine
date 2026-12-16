@@ -35,6 +35,8 @@ const RING_BUFFER: Duration = Duration::from_millis(500);
 const PROBE_RATES: [u32; 8] = [
     44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
 ];
+/// 200 ms waits with no device event before the stream is declared dead.
+const STALL_WAITS: u32 = 15;
 const PROBE_DEPTHS: [u16; 3] = [16, 24, 32];
 
 // HRESULTs from audioclient.h that mean something to the user.
@@ -395,6 +397,7 @@ impl Running {
             channels,
             buffer_frames,
         } = self;
+        let failed = callback.failure_flag();
         let mut packer = Packer::new(pack, dither);
         // Everything the loop touches is allocated here, once.
         let mut samples = vec![0.0f32; buffer_frames * channels];
@@ -403,23 +406,34 @@ impl Running {
         // Start with a buffer of silence, as WASAPI requires a filled buffer.
         if let Err(e) = render.write_to_device(&bytes, None) {
             eprintln!("engine :: exclusive output: first write failed: {e}");
+            failed.set();
             return;
         }
         if let Err(e) = client.start_stream() {
             eprintln!("engine :: exclusive output: start failed: {e}");
+            failed.set();
             return;
         }
 
+        // The device wakes us once per period, even while we write silence. A
+        // few seconds without a wake-up means it is gone or hung.
+        let mut silent_waits = 0u32;
         while !stop.load(Ordering::Relaxed) {
-            // The device wakes us once per period. A timeout only means we
-            // should look at `stop` again.
             if event.wait_for_event(200).is_err() {
+                silent_waits += 1;
+                if silent_waits >= STALL_WAITS {
+                    eprintln!("engine :: exclusive output: the device stopped responding");
+                    failed.set();
+                    break;
+                }
                 continue;
             }
+            silent_waits = 0;
             let frames = match client.get_available_space_in_frames() {
                 Ok(f) => (f as usize).min(buffer_frames),
                 Err(e) => {
                     eprintln!("engine :: exclusive output stopped: {e}");
+                    failed.set();
                     break;
                 }
             };
@@ -431,6 +445,7 @@ impl Running {
             packer.pack(&samples[..n], &mut bytes[..n * pack.container_bytes()]);
             if let Err(e) = render.write_to_device(&bytes[..n * pack.container_bytes()], None) {
                 eprintln!("engine :: exclusive output stopped: {e}");
+                failed.set();
                 break;
             }
         }

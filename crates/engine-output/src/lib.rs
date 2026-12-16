@@ -29,7 +29,7 @@ use std::fmt;
 
 pub use callback::OutputCallback;
 pub use null::{NullSink, Pace};
-pub use stream::{new_stream, OutputStream};
+pub use stream::{new_stream, FailureFlag, OutputStream};
 
 /// Interleaved f32 PCM format of a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
