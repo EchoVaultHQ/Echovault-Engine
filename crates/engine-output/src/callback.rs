@@ -3,6 +3,27 @@ use std::sync::Arc;
 
 use crate::stream::Shared;
 
+/// A gain change is spread over this many frames (about 10 ms at 48 kHz), so a
+/// mute or a volume step does not click.
+const RAMP_FRAMES: f32 = 480.0;
+
+/// Scale `src` into `dst`, moving `applied` toward `target` by `step` per
+/// sample. Once there it is a plain multiply, so a steady gain of 1.0 passes
+/// samples through untouched.
+fn scale(dst: &mut [f32], src: &[f32], applied: &mut f32, target: f32, step: f32) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        if *applied != target {
+            let delta = target - *applied;
+            *applied = if delta.abs() <= step {
+                target
+            } else {
+                *applied + step.copysign(delta)
+            };
+        }
+        *d = *s * *applied;
+    }
+}
+
 /// The pull side of a stream. Call [`fill`](Self::fill) from the device
 /// callback (or a timer thread). It never locks, allocates or logs.
 pub struct OutputCallback {
@@ -10,6 +31,9 @@ pub struct OutputCallback {
     shared: Arc<Shared>,
     channels: usize,
     acked: u64,
+    /// The gain actually in use. `None` until the first audio, which starts at
+    /// the requested gain instead of ramping up to it.
+    applied: Option<f32>,
 }
 
 impl OutputCallback {
@@ -19,6 +43,7 @@ impl OutputCallback {
             shared,
             channels: channels as usize,
             acked: 0,
+            applied: None,
         }
     }
 
@@ -49,7 +74,9 @@ impl OutputCallback {
             return 0;
         }
 
-        let gain = f32::from_bits(self.shared.gain.load(Ordering::Relaxed));
+        let target = f32::from_bits(self.shared.gain.load(Ordering::Relaxed));
+        let mut applied = self.applied.unwrap_or(target);
+        let step = 1.0 / (RAMP_FRAMES * self.channels as f32);
         let want = out.len() - out.len() % self.channels;
         let n = self.consumer.slots().min(want);
         let n = n - n % self.channels;
@@ -57,15 +84,12 @@ impl OutputCallback {
         if n > 0 {
             if let Ok(chunk) = self.consumer.read_chunk(n) {
                 let (a, b) = chunk.as_slices();
-                for (dst, src) in out[..a.len()].iter_mut().zip(a) {
-                    *dst = *src * gain;
-                }
-                for (dst, src) in out[a.len()..n].iter_mut().zip(b) {
-                    *dst = *src * gain;
-                }
+                scale(&mut out[..a.len()], a, &mut applied, target, step);
+                scale(&mut out[a.len()..n], b, &mut applied, target, step);
                 chunk.commit_all();
             }
         }
+        self.applied = Some(applied);
         out[n..].fill(0.0);
 
         if n < want && self.shared.input_active.load(Ordering::Relaxed) {

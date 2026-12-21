@@ -310,6 +310,30 @@ mod tests {
     }
 
     #[test]
+    fn a_gain_change_ramps_instead_of_jumping() {
+        let (mut stream, mut cb) = new_stream(FORMAT, Duration::from_millis(100));
+        stream.set_playing(true);
+        stream.write(&[1.0; 4]);
+        let mut out = [0.0f32; 4];
+        cb.fill(&mut out);
+        assert_eq!(out, [1.0; 4], "the first gain applies at once");
+        stream.set_gain(0.0);
+        stream.write(&vec![1.0; 2400]);
+        let mut out = vec![0.0f32; 2400];
+        assert_eq!(cb.fill(&mut out), 1200);
+        assert!(out[0] > 0.99, "starts from the old gain: {}", out[0]);
+        assert!(
+            out.windows(2).all(|w| w[1] <= w[0]),
+            "falls without a step back up"
+        );
+        assert!(
+            out.windows(2).all(|w| w[0] - w[1] < 0.01),
+            "no single step is audible as a click"
+        );
+        assert_eq!(out[2399], 0.0, "ends fully muted");
+    }
+
+    #[test]
     fn a_restricted_device_opens_the_closest_format() {
         let ranges = vec![FormatRange {
             channels: 2,
