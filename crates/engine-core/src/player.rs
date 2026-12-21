@@ -93,6 +93,10 @@ const TICK_WHILE_PLAYING: Duration = Duration::from_millis(5);
 /// How much of a queued track is decoded before it is needed.
 const PREBUFFER: Duration = Duration::from_secs(2);
 /// Packets decoded per tick while prebuffering, so playback is never starved.
+/// How long to wait after muting a stream before closing it: a little more
+/// than the device-side gain ramp (about 10 ms).
+const MUTE_BEFORE_CLOSE: Duration = Duration::from_millis(20);
+
 const PREBUFFER_PACKETS_PER_TICK: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -623,13 +627,12 @@ impl Player {
     }
 
     fn load(&mut self, id: Option<u64>, path: &str, replay_gain: Option<ReplayGainValues>) {
-        self.set_state(State::Stopped);
-        self.track = None;
-        self.next = None;
-
         let decoder = match Decoder::open(Path::new(path)) {
             Ok(d) => d,
             Err(e) => {
+                self.set_state(State::Stopped);
+                self.track = None;
+                self.next = None;
                 let code = match e {
                     DecodeError::NotFound(_) => ErrorCode::FileNotFound,
                     DecodeError::Unsupported(_) => ErrorCode::UnsupportedFormat,
@@ -646,6 +649,14 @@ impl Player {
         };
 
         let reusable = self.stream.is_some() && self.stream_request == Some(format);
+        if !reusable {
+            // The device is about to be closed and reopened at another format:
+            // silence it first so the cut is not heard as a pop.
+            self.mute_before_close();
+        }
+        self.set_state(State::Stopped);
+        self.track = None;
+        self.next = None;
         self.written_total = 0;
         if reusable {
             self.eq.reset();
@@ -678,6 +689,20 @@ impl Player {
         self.emit(Event::TrackChanged {
             path: path.to_string(),
         });
+    }
+
+    /// Fade a stream that is playing to silence and give the fade time to run,
+    /// ahead of closing it. Gain is applied on the device side and ramps over a
+    /// few milliseconds, so this is heard at once, however much is buffered.
+    /// Nothing to do if it is paused, absent or already dead.
+    fn mute_before_close(&self) {
+        if self.state != State::Playing {
+            return;
+        }
+        if let Some(stream) = self.stream.as_ref().filter(|s| !s.has_failed()) {
+            stream.set_gain(0.0);
+            std::thread::sleep(MUTE_BEFORE_CLOSE);
+        }
     }
 
     /// True while an exclusive device is open and nothing is playing to it.
@@ -845,6 +870,7 @@ impl Player {
                 channels: track_info.channels,
             };
             let resume_at = self.current_frame();
+            self.mute_before_close();
             self.stream = None;
             if let Err(e) = self.open_stream(format, track_info.bit_depth) {
                 self.set_state(State::Stopped);
