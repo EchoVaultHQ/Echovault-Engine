@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use echovault_output::{AudioSink, OpenRequest, OutputMode, OutputStream, SinkError, StreamFormat};
 use echovault_protocol::{
-    DeviceCapabilities, DeviceInfo, ErrorCode, Event, OutputInfo, OutputMode as WireMode,
+    CueRange, DeviceCapabilities, DeviceInfo, ErrorCode, Event, OutputInfo, OutputMode as WireMode,
     ReplayGainValues,
 };
 
@@ -34,6 +34,7 @@ pub enum Msg {
         id: Option<u64>,
         path: String,
         replay_gain: Option<ReplayGainValues>,
+        cue: Option<CueRange>,
     },
     Play {
         id: Option<u64>,
@@ -52,6 +53,7 @@ pub enum Msg {
         id: Option<u64>,
         path: Option<String>,
         replay_gain: Option<ReplayGainValues>,
+        cue: Option<CueRange>,
     },
     SetVolume {
         id: Option<u64>,
@@ -294,6 +296,15 @@ fn format_of(info: &TrackInfo) -> StreamFormat {
     }
 }
 
+/// Open a file, or the CUE range of it.
+fn open_track(path: &str, cue: Option<CueRange>) -> Result<Decoder, DecodeError> {
+    let mut decoder = Decoder::open(Path::new(path))?;
+    if let Some(range) = cue {
+        decoder.set_range(range)?;
+    }
+    Ok(decoder)
+}
+
 struct Player {
     sink: Box<dyn AudioSink>,
     device: Option<String>,
@@ -423,7 +434,8 @@ impl Player {
                 id,
                 path,
                 replay_gain,
-            } => self.load(id, &path, replay_gain),
+                cue,
+            } => self.load(id, &path, replay_gain, cue),
             Msg::Play { id } => self.play(id),
             Msg::Pause { id } => {
                 if self.state == State::Playing {
@@ -440,7 +452,8 @@ impl Player {
                 id,
                 path,
                 replay_gain,
-            } => self.set_next(id, path, replay_gain),
+                cue,
+            } => self.set_next(id, path, replay_gain, cue),
             Msg::SetVolume { id, volume } => {
                 self.volume = volume.clamp(0.0, 1.0);
                 if let Some(stream) = &self.stream {
@@ -695,8 +708,14 @@ impl Player {
         )
     }
 
-    fn load(&mut self, id: Option<u64>, path: &str, replay_gain: Option<ReplayGainValues>) {
-        let mut decoder = match Decoder::open(Path::new(path)) {
+    fn load(
+        &mut self,
+        id: Option<u64>,
+        path: &str,
+        replay_gain: Option<ReplayGainValues>,
+        cue: Option<CueRange>,
+    ) {
+        let mut decoder = match open_track(path, cue) {
             Ok(d) => d,
             Err(e) => {
                 self.set_state(State::Stopped);
@@ -1193,6 +1212,7 @@ impl Player {
         id: Option<u64>,
         path: Option<String>,
         replay_gain: Option<ReplayGainValues>,
+        cue: Option<CueRange>,
     ) {
         let Some(path) = path else {
             self.next = None;
@@ -1206,7 +1226,7 @@ impl Player {
             self.fail(id, ErrorCode::BadRequest, "no track loaded");
             return;
         }
-        let mut decoder = match Decoder::open(Path::new(&path)) {
+        let mut decoder = match open_track(&path, cue) {
             Ok(d) => d,
             Err(e) => {
                 let code = match e {

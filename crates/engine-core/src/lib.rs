@@ -5,6 +5,7 @@
 //! channel given to [`Engine::new`], so a single writer can own stdout.
 
 pub mod convert;
+pub mod cue;
 pub mod decoder;
 mod dff;
 pub mod dsd;
@@ -158,14 +159,27 @@ impl Engine {
             }
             Command::Hello { .. } => self.emit(Event::Ack { id }),
             Command::Ping => self.emit(Event::Pong),
-            Command::Load { path, replay_gain } => self.forward(
+            Command::Load {
+                path,
+                replay_gain,
+                cue,
+            } => self.forward(
                 id,
                 Msg::Load {
                     id,
                     path,
                     replay_gain,
+                    cue,
                 },
             ),
+            Command::ReadCue { path } => match cue::read(Path::new(&path)) {
+                Ok(sheet) => self.emit(Event::CueSheet { id, sheet }),
+                Err(message) => self.emit(Event::Error {
+                    id,
+                    code: ErrorCode::DecodeFailed,
+                    message,
+                }),
+            },
             Command::Play => self.forward(id, Msg::Play { id }),
             Command::Pause => self.forward(id, Msg::Pause { id }),
             Command::Stop => self.forward(id, Msg::Stop { id }),
@@ -235,12 +249,17 @@ impl Engine {
                     },
                 },
             ),
-            Command::SetNext { path, replay_gain } => self.forward(
+            Command::SetNext {
+                path,
+                replay_gain,
+                cue,
+            } => self.forward(
                 id,
                 Msg::SetNext {
                     id,
                     path,
                     replay_gain,
+                    cue,
                 },
             ),
             Command::Scan { paths } => self.scan(id, paths),

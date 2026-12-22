@@ -19,6 +19,7 @@ use symphonia::core::units::{TimeBase, Timestamp};
 use crate::dsd::{self, DsdSource};
 use crate::replaygain::Tags as ReplayGainTags;
 use crate::wavpack::{self, WavPackSource};
+use echovault_protocol::CueRange;
 
 /// libopus carries state from packet to packet, so after a seek it has to decode
 /// some audio before the target to settle. RFC 7845 asks for at least 80 ms;
@@ -92,6 +93,16 @@ impl TrackInfo {
 /// neither); everything else goes through symphonia.
 pub struct Decoder {
     inner: Inner,
+    window: Option<Window>,
+}
+
+/// The part of a file that plays as the whole track (CUE).
+struct Window {
+    range: CueRange,
+    /// The range in frames of the current format.
+    start: u64,
+    end: Option<u64>,
+    info: TrackInfo,
 }
 
 enum Inner {
@@ -209,10 +220,16 @@ impl Decoder {
         } else {
             Inner::Symphonia(Box::new(SymphoniaDecoder::open(path)?))
         };
-        Ok(Decoder { inner })
+        Ok(Decoder {
+            inner,
+            window: None,
+        })
     }
 
     pub fn info(&self) -> &TrackInfo {
+        if let Some(window) = &self.window {
+            return &window.info;
+        }
         match &self.inner {
             Inner::Symphonia(d) => d.info(),
             Inner::WavPack(d) => d.info(),
@@ -223,17 +240,60 @@ impl Decoder {
     /// Switch a DSD file between conversion to PCM and raw DoP payloads,
     /// keeping the position in time. False (and no change) for other files.
     pub fn set_dop(&mut self, on: bool) -> bool {
-        match &mut self.inner {
-            Inner::Dsd(d) => {
-                d.set_dop(on);
-                true
-            }
-            _ => false,
+        let Inner::Dsd(d) = &mut self.inner else {
+            return false;
+        };
+        d.set_dop(on);
+        // The frames changed size, so the range has to be worked out again.
+        if let Some(window) = self.window.take() {
+            let position = d.position_frames();
+            // It fitted before, and the file is as long in time as it was.
+            let _ = self.set_range(window.range);
+            let _ = self.seek_inner(position);
         }
+        true
+    }
+
+    /// From now on the track is only `range` of the file: its length, its
+    /// positions and its end. Errors if the range is empty or starts past the
+    /// end.
+    pub fn set_range(&mut self, range: CueRange) -> Result<(), DecodeError> {
+        self.window = None;
+        let info = self.info().clone();
+        let rate = u64::from(info.sample_rate);
+        let frame = |cue: u64| cue.saturating_mul(rate) / 75;
+        let total = info.total_frames;
+        let start = frame(range.start);
+        let end = range
+            .end
+            .map(frame)
+            .map(|end| total.map_or(end, |total| end.min(total)))
+            .or(total);
+        if end.is_some_and(|end| start >= end) {
+            return Err(DecodeError::Failed(
+                "the CUE range is empty or past the end of the file".into(),
+            ));
+        }
+        self.seek_inner(start)?;
+        self.window = Some(Window {
+            range,
+            start,
+            end,
+            info: TrackInfo {
+                total_frames: end.map(|end| end - start),
+                ..info
+            },
+        });
+        Ok(())
     }
 
     /// Index of the next frame [`read`](Self::read) will produce.
     pub fn position_frames(&self) -> u64 {
+        let start = self.window.as_ref().map_or(0, |w| w.start);
+        self.inner_position().saturating_sub(start)
+    }
+
+    fn inner_position(&self) -> u64 {
         match &self.inner {
             Inner::Symphonia(d) => d.position_frames(),
             Inner::WavPack(d) => d.position_frames(),
@@ -243,6 +303,17 @@ impl Decoder {
 
     /// Seek so the next frame read is exactly `frame` (or the end of the file).
     pub fn seek_frames(&mut self, frame: u64) -> Result<(), DecodeError> {
+        let frame = match &self.window {
+            Some(w) => {
+                let at = w.start.saturating_add(frame);
+                w.end.map_or(at, |end| at.min(end))
+            }
+            None => frame,
+        };
+        self.seek_inner(frame)
+    }
+
+    fn seek_inner(&mut self, frame: u64) -> Result<(), DecodeError> {
         match &mut self.inner {
             Inner::Symphonia(d) => d.seek_frames(frame),
             Inner::WavPack(d) => d.seek_frames(frame),
@@ -254,6 +325,27 @@ impl Decoder {
     /// Returns the number of frames appended, or `None` at the end of the file.
     /// A packet that fails to decode is skipped, like most players do.
     pub fn read(&mut self, out: &mut Vec<f32>) -> Result<Option<usize>, DecodeError> {
+        let Some((end, channels)) = self
+            .window
+            .as_ref()
+            .and_then(|w| Some((w.end?, usize::from(w.info.channels))))
+        else {
+            return self.read_inner(out);
+        };
+        let left = end.saturating_sub(self.inner_position());
+        if left == 0 {
+            return Ok(None);
+        }
+        let before = out.len();
+        let Some(frames) = self.read_inner(out)? else {
+            return Ok(None);
+        };
+        let kept = (frames as u64).min(left) as usize;
+        out.truncate(before + kept * channels);
+        Ok(Some(kept))
+    }
+
+    fn read_inner(&mut self, out: &mut Vec<f32>) -> Result<Option<usize>, DecodeError> {
         match &mut self.inner {
             Inner::Symphonia(d) => d.read(out),
             Inner::WavPack(d) => d.read(out),

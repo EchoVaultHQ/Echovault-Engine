@@ -41,14 +41,15 @@ backend.
 | `list_devices` | | `devices` | implemented |
 | `set_device` | `device` (an id from `devices`, or `null` for the system default) | `ack` / `error` (`device_failed`) | implemented |
 | `set_output` | `device` (as `set_device`; may be left out for the default), `mode` (`shared`, `exclusive`), `bit_perfect` (optional, default false), `dop` (optional, default false) | `ack`, then `output_info` once the device is open (see below); `error` (`device_failed`) for an unknown device | implemented (the sinks that honour `exclusive` are added per OS) |
-| `load` | `path`, optional `replay_gain` | `ack`, then `track_changed`; `error` on failure | implemented |
+| `read_cue` | `path` of a `.cue` sheet | `cue_sheet`, or `error` `decode_failed` | implemented |
+| `load` | `path`, optional `replay_gain`, `cue` | `ack`, then `track_changed`; `error` on failure | implemented |
 | `play` / `pause` / `stop` | | `ack` | implemented |
 | `seek` | `position_ms` | `ack`, then one `position` | implemented |
 | `set_volume` | `volume` (0.0 to 1.0, linear; engine applies the taper) | `ack` | implemented |
 | `scan` | `paths` (1 to 5000) | one `scanned` per file, in order, then `scan_done` (no `ack`); `error` `bad_request` for an empty or oversized list | implemented |
 | `set_replaygain` | `mode` (`off`, `track`, `album`), `preamp_db` (optional, default 0, clamped to ±15) | `ack`, or `error` `bad_request` for a non-finite preamp | implemented |
 | `set_eq` | `gains_db` (exactly 10 numbers, dB, for 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16 kHz; clamped to ±24) | `ack`, or `error` `bad_request` for the wrong count | implemented |
-| `set_next` | `path` or `null`, optional `replay_gain` | `ack` / `error` (same codes as `load`; `bad_request` if nothing is loaded) | implemented |
+| `set_next` | `path` or `null`, optional `replay_gain`, `cue` | `ack` / `error` (same codes as `load`; `bad_request` if nothing is loaded) | implemented |
 
 Unimplemented commands reply `error` with code `not_implemented`.
 
@@ -89,6 +90,7 @@ Playback semantics:
   - If the device is lost while it is open (unplugged, driver reset, or no wake-up from an exclusive device for 3 s), the engine reopens it on the same device and carries on from the same position; a new `output_info` says what it got. If the device is gone it plays on the default, and an exclusive device another program has taken is reopened in shared mode. A device that fails again within 2 s stops playback with an `error` `device_failed` (`id` null). Loss is noticed on the next command if the player is paused.
   - A track of another rate than the open stream is converted to the stream's rate (gapless playback is kept), so in exclusive mode a gapless join across a rate change is resampled rather than switching the device. A `load` of a file with a different format reopens the device at the new rate.
 - DSD (`.dsf`, and uncompressed `.dff`) is converted to PCM: 176.4 kHz (192 kHz for 48 kHz-family rates), 24-bit, DSD 0 dB at -6 dBFS. `bit_perfect` is never reported for it.
+- CUE: `cue_sheet` carries `{title?, performer?, tracks: [{number, title?, performer?, file, start, end?, replay_gain?}]}`. Positions are in CD frames (1/75 s). To play a track, `load` its `file` with `cue: {start, end}` (and its `replay_gain`, if given); position and duration are then those of the track. `set_next` takes the same, and consecutive tracks of one file join gaplessly. `track_changed.path` is the file, so the app keeps count of which track it queued.
 - DoP: with `set_output {dop: true}` in exclusive mode, a DSD file goes to the DAC as 24-bit words at the DSD rate / 16 (176.4 kHz for DSD64, 352.8 for DSD128, 705.6 for DSD256), and `output_info.dop` and `bit_perfect` are true. Volume, the equaliser and ReplayGain do nothing while it holds, so the app should show that. If the device cannot run that rate and channel count at 24 bits or more, the file is converted to PCM as usual. A queued track that cannot share the stream (PCM behind DoP, or another DSD rate) reopens the device when the current one ends, with a short gap. A DAC without DoP support plays quiet noise: offer it only as an opt-in.
 - Output formats: the engine opens the device with the file's rate and channel count when it can. Otherwise it opens the closest format on offer (keeping the rate if possible, then stereo) and converts: mono is duplicated to both sides, surround is downmixed to stereo (LFE dropped, no clipping), and a different sample rate is resampled. `position_ms` and `duration_ms` always describe the file, not the device. `load` fails with `device_failed` only when the device offers no usable format.
 

@@ -32,6 +32,13 @@ pub enum Command {
         /// file can still be levelled without the app rewriting the file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay_gain: Option<ReplayGainValues>,
+        /// Play only this range of the file, as one track of a CUE sheet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue: Option<CueRange>,
+    },
+    /// Parse a CUE sheet; answered by `cue_sheet`.
+    ReadCue {
+        path: String,
     },
     Play,
     Pause,
@@ -45,6 +52,9 @@ pub enum Command {
         /// Same as on `load`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay_gain: Option<ReplayGainValues>,
+        /// Same as on `load`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue: Option<CueRange>,
     },
     /// Measure the loudness of files (EBU R128 / ITU-R BS.1770) without
     /// playing them. One `scanned` event per file, in order, then one
@@ -194,6 +204,11 @@ pub enum Event {
     OutputInfo(OutputInfo),
     /// One file of a `scan`: `loudness` on success, otherwise `error` says why
     /// (not found, unsupported, silent, shorter than 0.4 s...).
+    CueSheet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        sheet: CueSheet,
+    },
     Scanned {
         id: Option<u64>,
         path: String,
@@ -247,6 +262,41 @@ pub struct DeviceCapabilities {
     /// Bit depths it accepts exclusively (16, 24, 32), ascending.
     pub bit_depths: Vec<u16>,
     pub max_channels: u16,
+}
+
+/// Part of a file, in CD frames (1/75 s, the unit CUE sheets use). `end` left
+/// out means the end of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CueRange {
+    pub start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+}
+
+/// One track of a CUE sheet. `file`, `start` and `end` are what to give to
+/// `load`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CueTrack {
+    pub number: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performer: Option<String>,
+    pub file: String,
+    pub start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_gain: Option<ReplayGainValues>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CueSheet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performer: Option<String>,
+    pub tracks: Vec<CueTrack>,
 }
 
 /// The state of the open output stream.
@@ -338,7 +388,8 @@ mod tests {
             load.command,
             Command::Load {
                 path: "a.flac".into(),
-                replay_gain: None
+                replay_gain: None,
+                cue: None,
             }
         );
         let load: Request = serde_json::from_str(
@@ -354,12 +405,14 @@ mod tests {
                     track_peak: Some(0.9),
                     ..Default::default()
                 }),
+                cue: None,
             }
         );
         // And the old form serialises without the new field.
         let json = serde_json::to_string(&Command::Load {
             path: "a.flac".into(),
             replay_gain: None,
+            cue: None,
         })
         .unwrap();
         assert_eq!(json, r#"{"cmd":"load","path":"a.flac"}"#);

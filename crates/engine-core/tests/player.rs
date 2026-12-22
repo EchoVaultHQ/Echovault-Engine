@@ -193,6 +193,7 @@ impl Harness {
         let id = self.send(Command::Load {
             path: fixture(name),
             replay_gain: None,
+            cue: None,
         });
         self.expect_ack(id);
         assert_eq!(
@@ -224,6 +225,7 @@ fn load_errors_carry_the_request_id_and_a_code() {
     let id = h.send(Command::Load {
         path: fixture("missing.flac"),
         replay_gain: None,
+        cue: None,
     });
     let e = h.next();
     assert_eq!(Harness::error_code(&e), ErrorCode::FileNotFound);
@@ -235,6 +237,7 @@ fn load_errors_carry_the_request_id_and_a_code() {
             .to_string_lossy()
             .into_owned(),
         replay_gain: None,
+        cue: None,
     });
     assert_eq!(Harness::error_code(&h.next()), ErrorCode::UnsupportedFormat);
 }
@@ -850,6 +853,7 @@ impl Harness {
         let id = self.send(Command::SetNext {
             path: Some(fixture(name)),
             replay_gain: None,
+            cue: None,
         });
         // While playing, a position event can arrive before the ack.
         self.until(|e| *e == Event::Ack { id: Some(id) });
@@ -1066,6 +1070,7 @@ fn set_next_null_clears_the_queue() {
     let id = h.send(Command::SetNext {
         path: None,
         replay_gain: None,
+        cue: None,
     });
     h.expect_ack(id);
     h.send(Command::Play);
@@ -1093,6 +1098,7 @@ fn set_next_reports_the_same_errors_as_load_and_keeps_playing() {
     let id = h.send(Command::SetNext {
         path: Some(fixture("sine_16_44100.flac")),
         replay_gain: None,
+        cue: None,
     });
     let e = h.next();
     assert_eq!(Harness::error_code(&e), ErrorCode::BadRequest);
@@ -1102,6 +1108,7 @@ fn set_next_reports_the_same_errors_as_load_and_keeps_playing() {
     let id = h.send(Command::SetNext {
         path: Some(fixture("nope.flac")),
         replay_gain: None,
+        cue: None,
     });
     let e = h.next();
     assert_eq!(Harness::error_code(&e), ErrorCode::FileNotFound);
@@ -1111,6 +1118,7 @@ fn set_next_reports_the_same_errors_as_load_and_keeps_playing() {
     h.send(Command::SetNext {
         path: Some(not_audio.to_string_lossy().into_owned()),
         replay_gain: None,
+        cue: None,
     });
     assert_eq!(Harness::error_code(&h.next()), ErrorCode::UnsupportedFormat);
 
@@ -1573,6 +1581,7 @@ fn play_loaded_with(
     let id = h.send(Command::Load {
         path: fixture(name),
         replay_gain: values,
+        cue: None,
     });
     h.expect_ack(id);
     h.send(Command::Play);
@@ -1660,6 +1669,7 @@ fn set_next_takes_supplied_values_too() {
             track_gain_db: Some(-12.0),
             ..Default::default()
         }),
+        cue: None,
     });
     h.until(|e| *e == Event::Ack { id: Some(id) });
     h.send(Command::Play);
@@ -1847,6 +1857,7 @@ fn set_output_with_no_track_does_not_leave_a_stale_stream() {
     h.send(Command::Load {
         path: fixture("missing.flac"),
         replay_gain: None,
+        cue: None,
     });
     h.until(|e| matches!(e, Event::Error { .. }));
     let id = h.send(Command::SetOutput {
@@ -1988,6 +1999,7 @@ fn play_with_dsp_on(h: &mut Harness, name: &str) {
             track_gain_db: Some(-4.0),
             ..Default::default()
         }),
+        cue: None,
     });
     h.expect_ack(id);
     h.until(|e| matches!(e, Event::TrackChanged { .. }));
@@ -2202,6 +2214,7 @@ fn bit_perfect_is_not_claimed_for_dsd_converted_to_pcm() {
     let id = h.send(Command::Load {
         path: path.to_string_lossy().into_owned(),
         replay_gain: None,
+        cue: None,
     });
     h.expect_ack(id);
     h.until(|e| matches!(e, Event::TrackChanged { .. }));
@@ -2237,6 +2250,7 @@ fn dsd_queued_behind_a_bit_perfect_track_is_still_processed() {
     let id = h.send(Command::Load {
         path: first.to_string_lossy().into_owned(),
         replay_gain: None,
+        cue: None,
     });
     h.expect_ack(id);
     h.until(|e| matches!(e, Event::TrackChanged { .. }));
@@ -2244,6 +2258,7 @@ fn dsd_queued_behind_a_bit_perfect_track_is_still_processed() {
     let id = h.send(Command::SetNext {
         path: Some(second.to_string_lossy().into_owned()),
         replay_gain: None,
+        cue: None,
     });
     h.expect_ack(id);
     let id = h.send(Command::Play);
@@ -2306,6 +2321,7 @@ fn load_path(h: &mut Harness, path: &Path) {
     let id = h.send(Command::Load {
         path: path.to_string_lossy().into_owned(),
         replay_gain: None,
+        cue: None,
     });
     h.expect_ack(id);
     h.until(|e| matches!(e, Event::TrackChanged { .. }));
@@ -2383,6 +2399,7 @@ fn two_dop_tracks_join_with_unbroken_markers() {
     let id = h.send(Command::SetNext {
         path: Some(second.to_string_lossy().into_owned()),
         replay_gain: None,
+        cue: None,
     });
     h.expect_ack(id);
     play_to_end(&mut h);
@@ -2400,6 +2417,7 @@ fn a_pcm_track_queued_after_a_dop_one_reopens_the_device() {
     let id = h.send(Command::SetNext {
         path: Some(fixture("sine_24_48000.flac")),
         replay_gain: None,
+        cue: None,
     });
     h.expect_ack(id);
     let id = h.send(Command::Play);
@@ -2414,4 +2432,31 @@ fn a_pcm_track_queued_after_a_dop_one_reopens_the_device() {
     let dsd = dop_payload(&file).len();
     assert_dop(&words(&got[..dsd]), &dop_payload(&file));
     assert!(got[dsd..] == decode_file("sine_24_48000.flac")[..]);
+}
+
+#[test]
+fn two_cue_ranges_of_one_file_join_into_the_whole_file() {
+    let path = fixture("stereo_16_44100.flac");
+    let (mut h, captured) = capture_harness();
+    let id = h.send(Command::Load {
+        path: path.clone(),
+        replay_gain: None,
+        cue: Some(echovault_protocol::CueRange {
+            start: 0,
+            end: Some(20),
+        }),
+    });
+    h.expect_ack(id);
+    h.until(|e| matches!(e, Event::TrackChanged { .. }));
+    let id = h.send(Command::SetNext {
+        path: Some(path),
+        replay_gain: None,
+        cue: Some(echovault_protocol::CueRange {
+            start: 20,
+            end: None,
+        }),
+    });
+    h.expect_ack(id);
+    play_to_end(&mut h);
+    assert!(*captured.lock().unwrap() == decode_file("stereo_16_44100.flac"));
 }
