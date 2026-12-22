@@ -14,6 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::decoder::{DecodeError, TrackInfo};
+use crate::id3;
 use crate::replaygain::Tags as ReplayGainTags;
 
 /// "DSD " chunk, "fmt " chunk and the "data" chunk's own header.
@@ -30,6 +31,9 @@ const KAISER_BETA: f64 = 10.0;
 
 /// Equal ones and zeros, fed to the filter beyond either end of the file.
 const SILENCE: u8 = 0x69;
+
+/// A tag bigger than this is not read (it holds cover art, not more text).
+const MAX_TAG_BYTES: u64 = 16 << 20;
 
 /// Output frames per [`DsfSource::read`].
 const CHUNK_FRAMES: u64 = 2048;
@@ -48,6 +52,22 @@ pub fn recognises(path: &Path) -> bool {
         .and_then(|mut f| f.read_exact(&mut magic))
         .is_ok()
         && &magic == b"DSD "
+}
+
+/// ReplayGain from the ID3v2 tag the header points to (0 when there is none).
+/// A tag that cannot be read leaves the file untagged.
+fn read_replay_gain(file: &mut File, at: u64, length: u64) -> ReplayGainTags {
+    let mut tag = Vec::new();
+    if at >= HEADER_BYTES && at < length {
+        let read = file
+            .seek(SeekFrom::Start(at))
+            .and_then(|_| file.take(MAX_TAG_BYTES).read_to_end(&mut tag));
+        if read.is_err() {
+            tag.clear();
+        }
+    }
+    let pairs = id3::user_text(&tag);
+    ReplayGainTags::from_raw(pairs.iter().map(|(k, v)| (k.as_str(), v.clone())))
 }
 
 pub struct DsfSource {
@@ -168,6 +188,7 @@ impl DsfSource {
         // A truncated file holds fewer whole block groups than it claims.
         let present = (length - HEADER_BYTES) / (BLOCK * u64::from(channels)) * BLOCK;
         let bytes = (samples / 8).min(present);
+        let replay_gain = read_replay_gain(&mut file, le64(&header, 20), length);
         // 16 DSD samples (2 bytes) per output frame at DSD64.
         let step = 2 * u64::from(multiple);
 
@@ -178,7 +199,7 @@ impl DsfSource {
                 channels: channels as u16,
                 bit_depth: Some(24),
                 total_frames: Some(bytes / step),
-                replay_gain: ReplayGainTags::default(),
+                replay_gain,
                 converted: true,
             },
             channels: channels as usize,

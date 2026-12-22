@@ -174,7 +174,7 @@ device showing 96 kHz/24-bit, and returning to shared mode restores the system.
 
 ### Phase 4: DSD and extras
 
-- [ ] `.dsf` and `.dff` parsers (DSD64/128/256), seek, metadata (ID3 in DSF). Done: `.dsf` playback and exact seeks (`engine-core/src/dsf.rs`), tested with generated files. To do: `.dff`, ID3 tags, and a real-world file
+- [ ] `.dsf` and `.dff` parsers (DSD64/128/256), seek, metadata (ID3 in DSF). Done: `.dsf` playback and exact seeks (`engine-core/src/dsf.rs`), tested with generated files. To do: `.dff`, and a real-world file. ReplayGain is read from the ID3v2 `TXXX` frames
 - [ ] DoP packing (24-bit PCM carrier at DSD rate / 16 with 0x05/0xFA markers) for DACs that support it. Only valid in exclusive mode with no DSP; add `dop` to `output_info`
 - [x] DSD to PCM fallback with a decimation FIR for shared mode or DACs without DoP. 176.4 kHz (192 kHz for the 48 kHz family), 24-bit, unity gain (DSD 0 dB is -6 dBFS), 50 kHz low-pass; never reported as bit-perfect. Not yet checked by ear or benchmarked
 - [ ] CUE sheet support (single-file albums): parse `.cue`, expose virtual tracks with start/end offsets. Needs scanner and DB changes in the app (a track row per cue entry with an offset)

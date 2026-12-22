@@ -8,6 +8,7 @@ pub mod convert;
 pub mod decoder;
 pub mod dsf;
 pub mod dsp;
+mod id3;
 pub mod loudness;
 pub mod mp4_gapless;
 mod player;
