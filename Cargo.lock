@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "echovault-core"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "audioadapter-buffers",
  "ebur128",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "echovault-engine"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "echovault-core",
  "echovault-output",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "echovault-output"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "alsa",
  "cpal",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "echovault-protocol"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "serde",
  "serde_json",
