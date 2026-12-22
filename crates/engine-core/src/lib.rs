@@ -217,12 +217,14 @@ impl Engine {
                 device,
                 mode,
                 bit_perfect,
+                dop,
             } => self.forward(
                 id,
                 Msg::SetOutput {
                     id,
                     device,
                     bit_perfect,
+                    dop,
                     mode: match mode {
                         echovault_protocol::OutputMode::Shared => {
                             echovault_output::OutputMode::Shared

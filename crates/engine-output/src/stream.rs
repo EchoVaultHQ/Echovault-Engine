@@ -24,6 +24,8 @@ pub(crate) struct Shared {
     pub(crate) input_active: AtomicBool,
     /// Set by the backend when the device is gone or has stopped taking audio.
     pub(crate) failed: AtomicBool,
+    /// The ring holds DSD payloads for DoP, not audio samples.
+    pub(crate) dop: AtomicBool,
 }
 
 impl Shared {
@@ -37,6 +39,7 @@ impl Shared {
             underruns: AtomicU64::new(0),
             input_active: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            dop: AtomicBool::new(false),
         }
     }
 }
@@ -152,6 +155,18 @@ impl OutputStream {
     /// Linear gain applied on the pull side, already tapered by the caller.
     pub fn set_gain(&self, gain: f32) {
         self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Carry DSD over PCM: each sample written is 16 DSD bits (0 to 65535, the
+    /// earliest the most significant). The output side adds the DoP marker,
+    /// applies no gain, and fills pauses with DSD silence. Set before writing;
+    /// only for an exclusive 24-bit or deeper device at the carrier rate.
+    pub fn set_dop(&self, on: bool) {
+        self.shared.dop.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_dop(&self) -> bool {
+        self.shared.dop.load(Ordering::Relaxed)
     }
 
     /// Drop everything buffered (seek, stop, new track). Takes effect on the
