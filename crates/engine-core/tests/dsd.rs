@@ -143,3 +143,81 @@ fn bad_headers_are_errors_not_panics() {
         }
     }
 }
+
+/// An ID3v2 tag holding the given `TXXX` frames, text in UTF-8 or UTF-16.
+fn id3(version: u8, encoding: u8, pairs: &[(&str, &str)]) -> Vec<u8> {
+    let text = |s: &str| -> Vec<u8> {
+        match encoding {
+            1 => std::iter::once(0xFEFFu16)
+                .chain(s.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            _ => s.as_bytes().to_vec(),
+        }
+    };
+    let synchsafe = |n: usize| [21, 14, 7, 0].map(|shift| ((n >> shift) & 0x7F) as u8);
+    let mut frames = Vec::new();
+    for (key, value) in pairs {
+        let mut body = vec![encoding];
+        body.extend(text(key));
+        body.extend(if encoding == 1 { vec![0, 0] } else { vec![0] });
+        body.extend(text(value));
+        frames.extend_from_slice(b"TXXX");
+        frames.extend(if version == 4 {
+            synchsafe(body.len())
+        } else {
+            (body.len() as u32).to_be_bytes()
+        });
+        frames.extend_from_slice(&[0, 0]);
+        frames.extend(body);
+    }
+    let mut tag = b"ID3".to_vec();
+    tag.extend_from_slice(&[version, 0, 0]);
+    tag.extend(synchsafe(frames.len()));
+    tag.extend(frames);
+    tag
+}
+
+fn with_tag(tag: &[u8]) -> Vec<u8> {
+    let mut bytes = Dsf::new(DSD64, &[1_000.0], 0.02).bytes();
+    let at = bytes.len() as u64;
+    bytes[20..28].copy_from_slice(&at.to_le_bytes());
+    bytes.extend_from_slice(tag);
+    bytes
+}
+
+#[test]
+fn replay_gain_is_read_from_the_id3_tag() {
+    for (version, encoding) in [(3, 0), (3, 1), (4, 3)] {
+        let tag = id3(
+            version,
+            encoding,
+            &[
+                ("replaygain_track_gain", "-6.50 dB"),
+                ("REPLAYGAIN_TRACK_PEAK", "0.5"),
+                ("replaygain_album_gain", "-4.00 dB"),
+            ],
+        );
+        let path = write_bytes(&format!("tag{version}{encoding}.dsf"), &with_tag(&tag));
+        let gain = Decoder::open(&path).unwrap().info().replay_gain;
+        assert_eq!(
+            gain.track_gain_db,
+            Some(-6.5),
+            "v2.{version} enc {encoding}"
+        );
+        assert_eq!(gain.track_peak, Some(0.5));
+        assert_eq!(gain.album_gain_db, Some(-4.0));
+        assert_eq!(gain.album_peak, None);
+    }
+}
+
+#[test]
+fn a_damaged_tag_is_ignored() {
+    let tag = id3(3, 0, &[("replaygain_track_gain", "-6.50 dB")]);
+    let mut huge_frame = tag.clone();
+    huge_frame[14..18].copy_from_slice(&u32::MAX.to_be_bytes());
+    for (i, broken) in [&tag[..7], &tag[..20], &huge_frame[..]].iter().enumerate() {
+        let path = write_bytes(&format!("broken{i}.dsf"), &with_tag(broken));
+        assert!(Decoder::open(&path).unwrap().info().replay_gain.is_empty());
+    }
+}
