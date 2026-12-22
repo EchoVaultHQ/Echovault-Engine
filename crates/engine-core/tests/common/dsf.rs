@@ -1,5 +1,8 @@
 //! Writes small `.dsf` files: sines run through a second-order sigma-delta
 //! modulator, so the tests need no binary fixtures.
+//! Each test file uses its own part of this.
+
+#![allow(dead_code)]
 
 use std::path::PathBuf;
 
@@ -91,4 +94,45 @@ pub fn write_bytes(name: &str, bytes: &[u8]) -> PathBuf {
     let path = std::env::temp_dir().join(format!("echovault-{}-{name}", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     path
+}
+
+/// One DSDIFF chunk: id, big-endian length, body, padded to an even length.
+pub fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = id.to_vec();
+    out.extend_from_slice(&(body.len() as u64).to_be_bytes());
+    out.extend_from_slice(body);
+    if body.len() % 2 == 1 {
+        out.push(0);
+    }
+    out
+}
+
+impl Dsf {
+    /// The same audio as a `.dff` file: channels interleaved byte by byte,
+    /// earliest sample in the most significant bit.
+    pub fn dff(&self, compression: &[u8; 4]) -> Vec<u8> {
+        let mut source = self.clone();
+        source.msb_first = true;
+        let packed: Vec<Vec<u8>> = source.tones.iter().map(|&f| source.modulate(f)).collect();
+        let data: Vec<u8> = (0..packed[0].len())
+            .flat_map(|i| packed.iter().map(move |c| c[i]))
+            .collect();
+
+        let mut channels = (self.tones.len() as u16).to_be_bytes().to_vec();
+        for i in 0..self.tones.len() {
+            channels.extend_from_slice(if i == 0 { b"SLFT" } else { b"SRGT" });
+        }
+        let mut properties = b"SND ".to_vec();
+        properties.extend(chunk(b"FS  ", &self.rate.to_be_bytes()));
+        properties.extend(chunk(b"CHNL", &channels));
+        properties.extend(chunk(b"CMPR", &[&compression[..], &[1, b'x']].concat()));
+
+        let mut body = b"DSD ".to_vec();
+        body.extend(chunk(b"FVER", &0x0105_0000u32.to_be_bytes()));
+        body.extend(chunk(b"PROP", &properties));
+        // An odd-sized chunk before the audio, to check the padding is skipped.
+        body.extend(chunk(b"COMT", &[0, 0, 0]));
+        body.extend(chunk(b"DSD ", &data));
+        chunk(b"FRM8", &body)
+    }
 }
