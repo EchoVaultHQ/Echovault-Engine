@@ -78,6 +78,7 @@ pub enum Msg {
         device: Option<String>,
         mode: OutputMode,
         bit_perfect: bool,
+        dop: bool,
     },
     Shutdown {
         id: Option<u64>,
@@ -136,9 +137,22 @@ struct Loaded {
     /// The same count once the whole track is in the ring; `None` while it still
     /// has audio to write.
     end_at: Option<u64>,
+    /// Queued only: it cannot join the open stream (DoP on one side), so the
+    /// device is reopened when the current track ends.
+    reopen: bool,
 }
 
 impl Loaded {
+    /// The decoder changed format: take its new description, keeping the
+    /// loudness values already settled on.
+    fn refresh_info(&mut self) {
+        let replay_gain = self.info.replay_gain;
+        self.info = TrackInfo {
+            replay_gain,
+            ..self.decoder.info().clone()
+        };
+    }
+
     fn new(
         path: String,
         decoder: Decoder,
@@ -164,6 +178,7 @@ impl Loaded {
             base_frame: 0,
             start_at: 0,
             end_at: None,
+            reopen: false,
         }
     }
 
@@ -272,6 +287,13 @@ fn feed(
     }
 }
 
+fn format_of(info: &TrackInfo) -> StreamFormat {
+    StreamFormat {
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+    }
+}
+
 struct Player {
     sink: Box<dyn AudioSink>,
     device: Option<String>,
@@ -283,6 +305,8 @@ struct Player {
     /// and channels, deep enough). Tracks that still need converting (a
     /// gapless join to another format) are not bypassed.
     bit_perfect_stream: bool,
+    /// DoP was asked for; the stream itself says whether it is in use.
+    dop: bool,
     stream: Option<OutputStream>,
     /// The format the stream was opened for; the device may run another.
     stream_request: Option<StreamFormat>,
@@ -320,6 +344,7 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>, idle_
         mode: OutputMode::Shared,
         bit_perfect: false,
         bit_perfect_stream: false,
+        dop: false,
         stream: None,
         stream_request: None,
         track: None,
@@ -458,15 +483,16 @@ impl Player {
                 Err(e) => self.fail(id, ErrorCode::DeviceFailed, e.to_string()),
             },
             Msg::SetDevice { id, device } => {
-                let (mode, bit_perfect) = (self.mode, self.bit_perfect);
-                self.set_output(id, device, mode, bit_perfect)
+                let (mode, bit_perfect, dop) = (self.mode, self.bit_perfect, self.dop);
+                self.set_output(id, device, mode, bit_perfect, dop)
             }
             Msg::SetOutput {
                 id,
                 device,
                 mode,
                 bit_perfect,
-            } => self.set_output(id, device, mode, bit_perfect),
+                dop,
+            } => self.set_output(id, device, mode, bit_perfect, dop),
             Msg::Shutdown { id } => {
                 self.stream = None;
                 self.ack(id);
@@ -506,6 +532,7 @@ impl Player {
         format: StreamFormat,
         bit_depth: Option<u32>,
         converted: bool,
+        dop: bool,
     ) -> Result<(), SinkError> {
         fn request(
             format: StreamFormat,
@@ -569,16 +596,32 @@ impl Player {
             stream.set_detail(detail);
         }
         let device_format = stream.format();
+        // DoP needs the words to arrive bit for bit, so there is no converting
+        // and no shared mode: the caller falls back to PCM.
+        if dop {
+            let detail = stream.detail();
+            if detail.mode != OutputMode::Exclusive
+                || device_format != format
+                || detail.float
+                || detail.bit_depth < 24
+            {
+                return Err(SinkError::UnsupportedFormat(
+                    "the device cannot carry DoP".into(),
+                ));
+            }
+            stream.set_dop(true);
+        }
         // Bit-perfect holds only if nothing between the decoder and the device
         // changes the samples: exclusive, no conversion, and the device is at
         // least as deep as the file (24 assumed when the file does not say). A
         // converted source (DSD) never qualifies.
         let detail = stream.detail().clone();
-        self.bit_perfect_stream = self.bit_perfect
-            && detail.mode == OutputMode::Exclusive
-            && !converted
-            && device_format == format
-            && u32::from(detail.bit_depth) >= bit_depth.unwrap_or(24);
+        self.bit_perfect_stream = dop
+            || self.bit_perfect
+                && detail.mode == OutputMode::Exclusive
+                && !converted
+                && device_format == format
+                && u32::from(detail.bit_depth) >= bit_depth.unwrap_or(24);
         stream.set_gain(self.stream_gain());
         self.eq = self
             .eq
@@ -605,6 +648,7 @@ impl Player {
             channels: device_format.channels,
             converting: device_format != format,
             bit_perfect: self.bit_perfect_stream,
+            dop,
             fallback_reason: detail.fallback_reason,
         }));
         self.stream = Some(stream);
@@ -614,6 +658,28 @@ impl Player {
     }
 
     /// A converter from the file's format to whatever the open stream runs.
+    /// Put a DSD decoder into DoP if that was asked for and could work, and
+    /// say whether it is.
+    fn wants_dop(&self, decoder: &mut Decoder) -> bool {
+        let on = self.dop && self.mode == OutputMode::Exclusive;
+        decoder.set_dop(on) && on
+    }
+
+    /// Open the output for `decoder`: as DoP when wanted and the device can
+    /// carry it, otherwise as PCM.
+    fn open_for(&mut self, decoder: &mut Decoder) -> Result<(), SinkError> {
+        if self.wants_dop(decoder) {
+            let info = decoder.info().clone();
+            match self.open_stream(format_of(&info), info.bit_depth, false, true) {
+                Ok(()) => return Ok(()),
+                Err(e) => eprintln!("engine :: DoP is not possible ({e}), converting to PCM"),
+            }
+            decoder.set_dop(false);
+        }
+        let info = decoder.info().clone();
+        self.open_stream(format_of(&info), info.bit_depth, info.converted, false)
+    }
+
     fn make_converter(&self, info: &TrackInfo) -> Result<Converter, String> {
         let device = self
             .stream
@@ -630,7 +696,7 @@ impl Player {
     }
 
     fn load(&mut self, id: Option<u64>, path: &str, replay_gain: Option<ReplayGainValues>) {
-        let decoder = match Decoder::open(Path::new(path)) {
+        let mut decoder = match Decoder::open(Path::new(path)) {
             Ok(d) => d,
             Err(e) => {
                 self.set_state(State::Stopped);
@@ -645,13 +711,12 @@ impl Player {
                 return;
             }
         };
+        let dop = self.wants_dop(&mut decoder);
         let info = decoder.info().clone();
-        let format = StreamFormat {
-            sample_rate: info.sample_rate,
-            channels: info.channels,
-        };
+        let format = format_of(&info);
 
-        let reusable = self.stream.is_some() && self.stream_request == Some(format);
+        let reusable = self.stream_request == Some(format)
+            && self.stream.as_ref().is_some_and(|s| s.is_dop() == dop);
         if !reusable {
             // The device is about to be closed and reopened at another format:
             // silence it first so the cut is not heard as a pop.
@@ -668,11 +733,12 @@ impl Player {
             }
         } else {
             self.stream = None;
-            if let Err(e) = self.open_stream(format, info.bit_depth, info.converted) {
+            if let Err(e) = self.open_for(&mut decoder) {
                 self.fail(id, ErrorCode::DeviceFailed, e.to_string());
                 return;
             }
         }
+        let info = decoder.info().clone();
 
         let converter = match self.make_converter(&info) {
             Ok(c) => c,
@@ -703,7 +769,12 @@ impl Player {
             return;
         }
         if let Some(stream) = self.stream.as_ref().filter(|s| !s.has_failed()) {
-            stream.set_gain(0.0);
+            if stream.is_dop() {
+                // No gain on DoP words: DSD silence instead.
+                stream.set_playing(false);
+            } else {
+                stream.set_gain(0.0);
+            }
             std::thread::sleep(MUTE_BEFORE_CLOSE);
         }
     }
@@ -831,6 +902,7 @@ impl Player {
         device: Option<String>,
         mode: OutputMode,
         bit_perfect: bool,
+        dop: bool,
     ) {
         if let Some(wanted) = &device {
             let known = self
@@ -850,6 +922,7 @@ impl Player {
         self.device = device;
         self.mode = mode;
         self.bit_perfect = bit_perfect;
+        self.dop = dop;
         if self.track.is_none() {
             // Nothing to carry on with. Drop any idle stream so the next load
             // opens the device the new way instead of reusing the old one.
@@ -866,16 +939,21 @@ impl Player {
     /// (a new device or mode, or a device that was lost). Errors are reported
     /// against `id`; returns false if the output could not be restored.
     fn reopen_current(&mut self, id: Option<u64>) -> bool {
-        if let Some(track) = self.track.as_ref() {
-            let track_info = track.info.clone();
-            let format = StreamFormat {
-                sample_rate: track_info.sample_rate,
-                channels: track_info.channels,
-            };
+        if self.track.is_some() {
             let resume_at = self.current_frame();
             self.mute_before_close();
             self.stream = None;
-            if let Err(e) = self.open_stream(format, track_info.bit_depth, track_info.converted) {
+            let Some(mut track) = self.track.take() else {
+                return true;
+            };
+            let old_rate = u64::from(track.info.sample_rate);
+            let opened = self.open_for(&mut track.decoder);
+            // Entering or leaving DoP changes what a frame is.
+            track.refresh_info();
+            let resume_at = resume_at * u64::from(track.info.sample_rate) / old_rate;
+            let track_info = track.info.clone();
+            self.track = Some(track);
+            if let Err(e) = opened {
                 self.set_state(State::Stopped);
                 self.fail(id, ErrorCode::DeviceFailed, e.to_string());
                 return false;
@@ -892,10 +970,12 @@ impl Player {
                 _ => {}
             }
             // The queued track converts to the device format too.
-            if let Some(next_info) = self.next.as_ref().map(|n| n.info.clone()) {
-                match (self.make_converter(&next_info), self.next.as_mut()) {
-                    (Ok(c), Some(n)) => n.converter = c,
-                    _ => self.next = None,
+            if let Some(mut next) = self.next.take() {
+                next.reopen = !self.fits_stream(&mut next.decoder);
+                next.refresh_info();
+                if let Ok(c) = self.make_converter(&next.info) {
+                    next.converter = c;
+                    self.next = Some(next);
                 }
             }
             if let Err(e) = self.reposition(resume_at) {
@@ -976,6 +1056,7 @@ impl Player {
         }
         self.prebuffer_next();
         self.promote_next();
+        self.reopen_for_next();
 
         if self.reached_end() {
             self.stop_and_rewind();
@@ -1032,7 +1113,7 @@ impl Player {
         }
         let join = current.end_at.unwrap_or(*written_total);
         match next.as_mut() {
-            Some(queued) if queued.end_at.is_none() => {
+            Some(queued) if queued.end_at.is_none() && !queued.reopen => {
                 queued.start_at = join;
                 let bypass = *bit_perfect_stream
                     && queued.converter.is_passthrough()
@@ -1063,6 +1144,10 @@ impl Player {
         if current.end_at.is_some() || queued.eof {
             return;
         }
+        // A track waiting for its own stream is decoded once that is open.
+        if queued.reopen {
+            return;
+        }
         let format = stream.format();
         let target = (PREBUFFER.as_secs_f64() * f64::from(format.sample_rate)) as usize
             * usize::from(format.channels);
@@ -1087,7 +1172,10 @@ impl Player {
             return;
         };
         let Some(end) = current.end_at else { return };
-        if self.next.is_none() || !stream.flush_done() || stream.frames_played() < end {
+        if self.next.as_ref().is_none_or(|n| n.reopen)
+            || !stream.flush_done()
+            || stream.frames_played() < end
+        {
             return;
         }
         self.track = self.next.take();
@@ -1118,7 +1206,7 @@ impl Player {
             self.fail(id, ErrorCode::BadRequest, "no track loaded");
             return;
         }
-        let decoder = match Decoder::open(Path::new(&path)) {
+        let mut decoder = match Decoder::open(Path::new(&path)) {
             Ok(d) => d,
             Err(e) => {
                 let code = match e {
@@ -1131,7 +1219,9 @@ impl Player {
             }
         };
         // Whatever the file's format, the stream stays as it is and the queued
-        // track is converted to it: a format change needs no reopen.
+        // track is converted to it: a format change needs no reopen. DoP is
+        // the exception, as nothing can be converted into or out of it.
+        let reopen = !self.fits_stream(&mut decoder);
         let converter = match self.make_converter(decoder.info()) {
             Ok(c) => c,
             Err(e) => {
@@ -1139,8 +1229,65 @@ impl Player {
                 return;
             }
         };
-        self.next = Some(Loaded::new(path, decoder, converter, replay_gain));
+        let mut queued = Loaded::new(path, decoder, converter, replay_gain);
+        queued.reopen = reopen;
+        self.next = Some(queued);
         self.ack(id);
+    }
+
+    /// Whether a queued decoder can join the open stream, putting it into DoP
+    /// if the stream is. When it cannot, it is left as it would be opened.
+    fn fits_stream(&self, decoder: &mut Decoder) -> bool {
+        let dop_stream = self.stream.as_ref().is_some_and(|s| s.is_dop());
+        if dop_stream {
+            let same = |d: &Decoder| Some(format_of(d.info())) == self.stream_request;
+            return decoder.set_dop(true) && same(decoder);
+        }
+        decoder.set_dop(false);
+        true
+    }
+
+    /// Hand over to a queued track that needs the device opened afresh, once
+    /// the current one has played out.
+    fn reopen_for_next(&mut self) {
+        let done = match (&self.track, &self.next, &self.stream) {
+            (Some(t), Some(n), Some(s)) => {
+                n.reopen && s.flush_done() && t.end_at.is_some_and(|end| s.frames_played() >= end)
+            }
+            _ => false,
+        };
+        if !done {
+            return;
+        }
+        let Some(mut next) = self.next.take() else {
+            return;
+        };
+        self.mute_before_close();
+        self.stream = None;
+        self.written_total = 0;
+        let opened = self.open_for(&mut next.decoder);
+        next.refresh_info();
+        next.reopen = false;
+        let converter = opened
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.make_converter(&next.info));
+        match converter {
+            Ok(c) => next.converter = c,
+            Err(e) => {
+                self.track = None;
+                self.set_state(State::Stopped);
+                self.fail(None, ErrorCode::DeviceFailed, e);
+                return;
+            }
+        }
+        let path = next.path.clone();
+        self.track = Some(next);
+        if let Some(stream) = &self.stream {
+            stream.set_playing(true);
+        }
+        self.emit(Event::TrackChanged { path });
+        self.last_position_at = Instant::now();
+        self.emit_position();
     }
 
     /// True once the device has played everything, with nothing queued after it.

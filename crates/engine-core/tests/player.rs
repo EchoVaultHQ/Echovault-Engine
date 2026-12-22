@@ -1718,6 +1718,7 @@ fn exclusive_opens_at_the_files_own_rate_and_depth() {
         device: None,
         mode: OutputMode::Exclusive,
         bit_perfect: false,
+        dop: false,
     });
     h.expect_ack(id);
     // A 24-bit 96 kHz file.
@@ -1745,6 +1746,7 @@ fn exclusive_on_a_stereo_only_device_remixes_a_mono_file_and_says_so() {
         device: None,
         mode: OutputMode::Exclusive,
         bit_perfect: false,
+        dop: false,
     });
     h.expect_ack(id);
     h.load("sine_16_44100.flac");
@@ -1767,6 +1769,7 @@ fn exclusive_that_is_refused_falls_back_to_shared_and_says_why() {
         device: None,
         mode: OutputMode::Exclusive,
         bit_perfect: false,
+        dop: false,
     });
     h.expect_ack(id);
     h.load("sine_24_48000.flac");
@@ -1792,6 +1795,7 @@ fn a_device_without_an_exclusive_mode_falls_back_too() {
         device: None,
         mode: OutputMode::Exclusive,
         bit_perfect: false,
+        dop: false,
     });
     h.next();
     h.load("sine_16_44100.flac");
@@ -1811,6 +1815,7 @@ fn switching_mode_with_a_track_loaded_reopens_and_keeps_the_position() {
         device: None,
         mode: OutputMode::Exclusive,
         bit_perfect: false,
+        dop: false,
     });
     h.until(|e| *e == Event::Ack { id: Some(id) });
     let info = h.last_info();
@@ -1821,6 +1826,7 @@ fn switching_mode_with_a_track_loaded_reopens_and_keeps_the_position() {
         device: None,
         mode: OutputMode::Shared,
         bit_perfect: false,
+        dop: false,
     });
     h.until(|e| *e == Event::Ack { id: Some(id) });
     assert_eq!(h.last_info().mode, OutputMode::Shared);
@@ -1847,6 +1853,7 @@ fn set_output_with_no_track_does_not_leave_a_stale_stream() {
         device: None,
         mode: OutputMode::Exclusive,
         bit_perfect: false,
+        dop: false,
     });
     h.until(|e| *e == Event::Ack { id: Some(id) });
     // Same format as before; it must still reopen, in the new mode.
@@ -1956,6 +1963,7 @@ fn bit_perfect_command(h: &mut Harness, mode: OutputMode, bit_perfect: bool) {
         device: None,
         mode,
         bit_perfect,
+        dop: false,
     });
     h.until(|e| *e == Event::Ack { id: Some(id) });
 }
@@ -2251,4 +2259,159 @@ fn dsd_queued_behind_a_bit_perfect_track_is_still_processed() {
         got[17_640..] != plain[..],
         "the equaliser must apply to DSD"
     );
+}
+
+/// The 24-bit words a capture holds.
+fn words(captured: &[f32]) -> Vec<u32> {
+    captured
+        .iter()
+        .map(|&s| ((s * 8_388_608.0) as i32 as u32) & 0x00FF_FFFF)
+        .collect()
+}
+
+/// What a mono, LSB-first DSF should look like packed as DoP (without the
+/// alternating markers): two DSD bytes per frame, earliest bit highest.
+fn dop_payload(file: &dsf::Dsf) -> Vec<u32> {
+    let bytes = file.bytes();
+    bytes[92..92 + (file.samples / 8) as usize]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u32::from(b[0].reverse_bits()) << 8 | u32::from(b[1].reverse_bits()))
+        .collect()
+}
+
+fn assert_dop(words: &[u32], payload: &[u32]) {
+    assert_eq!(words.len(), payload.len());
+    for (i, (&word, &want)) in words.iter().zip(payload).enumerate() {
+        assert_eq!(word & 0xFFFF, want, "payload of frame {i}");
+        assert!(matches!(word >> 16, 0x05 | 0xFA), "marker of frame {i}");
+        if i > 0 {
+            assert_ne!(word >> 16, words[i - 1] >> 16, "markers alternate at {i}");
+        }
+    }
+}
+
+fn set_dop(h: &mut Harness, mode: OutputMode) {
+    let id = h.send(Command::SetOutput {
+        device: None,
+        mode,
+        bit_perfect: false,
+        dop: true,
+    });
+    h.until(|e| *e == Event::Ack { id: Some(id) });
+}
+
+fn load_path(h: &mut Harness, path: &Path) {
+    let id = h.send(Command::Load {
+        path: path.to_string_lossy().into_owned(),
+        replay_gain: None,
+    });
+    h.expect_ack(id);
+    h.until(|e| matches!(e, Event::TrackChanged { .. }));
+}
+
+fn play_to_end(h: &mut Harness) {
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    h.until(|e| *e == Event::Ended);
+}
+
+#[test]
+fn dop_sends_the_dsd_bits_untouched_whatever_the_volume_says() {
+    for (rate, pcm_rate) in [(2_822_400, 176_400), (5_644_800, 352_800)] {
+        let file = dsf::Dsf::new(rate, &[1_000.0], 0.05);
+        let path = file.write(&format!("dop-{rate}.dsf"));
+        let (mut h, captured) = capture_harness();
+        set_dop(&mut h, OutputMode::Exclusive);
+        let id = h.send(Command::SetVolume { volume: 0.3 });
+        h.expect_ack(id);
+        let id = h.send(Command::SetEq {
+            gains_db: vec![6.0; 10],
+        });
+        h.expect_ack(id);
+        load_path(&mut h, &path);
+        let info = h.last_info();
+        assert!(info.dop && info.bit_perfect, "{info:?}");
+        assert_eq!(info.sample_rate, pcm_rate);
+        play_to_end(&mut h);
+        assert_dop(&words(&captured.lock().unwrap()), &dop_payload(&file));
+    }
+}
+
+#[test]
+fn dop_in_shared_mode_converts_to_pcm_instead() {
+    let path = dsf::Dsf::new(2_822_400, &[1_000.0], 0.05).write("dop-shared.dsf");
+    let (mut h, _captured) = capture_harness();
+    set_dop(&mut h, OutputMode::Shared);
+    load_path(&mut h, &path);
+    assert!(!h.last_info().dop, "{:?}", h.last_info());
+}
+
+#[test]
+fn dop_falls_back_to_pcm_when_the_device_cannot_run_the_rate() {
+    let path = dsf::Dsf::new(2_822_400, &[1_000.0], 0.05).write("dop-48k.dsf");
+    let (mut h, _captured) = capture_harness_on(Some((
+        vec![FormatRange {
+            channels: 1,
+            min_rate: 48_000,
+            max_rate: 48_000,
+        }],
+        StreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+    )));
+    set_dop(&mut h, OutputMode::Exclusive);
+    load_path(&mut h, &path);
+    let info = h.last_info();
+    assert!(!info.dop && !info.bit_perfect, "{info:?}");
+    assert_eq!(info.sample_rate, 48_000);
+    play_to_end(&mut h);
+}
+
+#[test]
+fn two_dop_tracks_join_with_unbroken_markers() {
+    // 4_410 bytes of DSD is 2_205 frames: an odd count, so a marker sequence
+    // restarted per track would repeat one at the join.
+    let mut file = dsf::Dsf::new(2_822_400, &[1_000.0], 0.0);
+    file.samples = 4_410 * 8;
+    let (first, second) = (file.write("join-a.dsf"), file.write("join-b.dsf"));
+    let (mut h, captured) = capture_harness();
+    set_dop(&mut h, OutputMode::Exclusive);
+    load_path(&mut h, &first);
+    let id = h.send(Command::SetNext {
+        path: Some(second.to_string_lossy().into_owned()),
+        replay_gain: None,
+    });
+    h.expect_ack(id);
+    play_to_end(&mut h);
+    let mut payload = dop_payload(&file);
+    payload.extend(dop_payload(&file));
+    assert_dop(&words(&captured.lock().unwrap()), &payload);
+}
+
+#[test]
+fn a_pcm_track_queued_after_a_dop_one_reopens_the_device() {
+    let file = dsf::Dsf::new(2_822_400, &[1_000.0], 0.05);
+    let (mut h, captured) = capture_harness();
+    set_dop(&mut h, OutputMode::Exclusive);
+    load_path(&mut h, &file.write("then-pcm.dsf"));
+    let id = h.send(Command::SetNext {
+        path: Some(fixture("sine_24_48000.flac")),
+        replay_gain: None,
+    });
+    h.expect_ack(id);
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    h.until(|e| matches!(e, Event::TrackChanged { .. }));
+    let info = h.last_info();
+    assert!(!info.dop, "{info:?}");
+    assert_eq!(info.sample_rate, 48_000);
+    h.until(|e| *e == Event::Ended);
+
+    let got = captured.lock().unwrap();
+    let dsd = dop_payload(&file).len();
+    assert_dop(&words(&got[..dsd]), &dop_payload(&file));
+    assert!(got[dsd..] == decode_file("sine_24_48000.flac")[..]);
 }

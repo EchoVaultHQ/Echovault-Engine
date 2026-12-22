@@ -40,7 +40,7 @@ backend.
 | `shutdown` | | `ack`, then exit | implemented |
 | `list_devices` | | `devices` | implemented |
 | `set_device` | `device` (an id from `devices`, or `null` for the system default) | `ack` / `error` (`device_failed`) | implemented |
-| `set_output` | `device` (as `set_device`; may be left out for the default), `mode` (`shared`, `exclusive`), `bit_perfect` (optional, default false) | `ack`, then `output_info` once the device is open (see below); `error` (`device_failed`) for an unknown device | implemented (the sinks that honour `exclusive` are added per OS) |
+| `set_output` | `device` (as `set_device`; may be left out for the default), `mode` (`shared`, `exclusive`), `bit_perfect` (optional, default false), `dop` (optional, default false) | `ack`, then `output_info` once the device is open (see below); `error` (`device_failed`) for an unknown device | implemented (the sinks that honour `exclusive` are added per OS) |
 | `load` | `path`, optional `replay_gain` | `ack`, then `track_changed`; `error` on failure | implemented |
 | `play` / `pause` / `stop` | | `ack` | implemented |
 | `seek` | `position_ms` | `ack`, then one `position` | implemented |
@@ -89,6 +89,7 @@ Playback semantics:
   - If the device is lost while it is open (unplugged, driver reset, or no wake-up from an exclusive device for 3 s), the engine reopens it on the same device and carries on from the same position; a new `output_info` says what it got. If the device is gone it plays on the default, and an exclusive device another program has taken is reopened in shared mode. A device that fails again within 2 s stops playback with an `error` `device_failed` (`id` null). Loss is noticed on the next command if the player is paused.
   - A track of another rate than the open stream is converted to the stream's rate (gapless playback is kept), so in exclusive mode a gapless join across a rate change is resampled rather than switching the device. A `load` of a file with a different format reopens the device at the new rate.
 - DSD (`.dsf`, and uncompressed `.dff`) is converted to PCM: 176.4 kHz (192 kHz for 48 kHz-family rates), 24-bit, DSD 0 dB at -6 dBFS. `bit_perfect` is never reported for it.
+- DoP: with `set_output {dop: true}` in exclusive mode, a DSD file goes to the DAC as 24-bit words at the DSD rate / 16 (176.4 kHz for DSD64, 352.8 for DSD128, 705.6 for DSD256), and `output_info.dop` and `bit_perfect` are true. Volume, the equaliser and ReplayGain do nothing while it holds, so the app should show that. If the device cannot run that rate and channel count at 24 bits or more, the file is converted to PCM as usual. A queued track that cannot share the stream (PCM behind DoP, or another DSD rate) reopens the device when the current one ends, with a short gap. A DAC without DoP support plays quiet noise: offer it only as an opt-in.
 - Output formats: the engine opens the device with the file's rate and channel count when it can. Otherwise it opens the closest format on offer (keeping the rate if possible, then stereo) and converts: mono is duplicated to both sides, surround is downmixed to stereo (LFE dropped, no clipping), and a different sample rate is resampled. `position_ms` and `duration_ms` always describe the file, not the device. `load` fails with `device_failed` only when the device offers no usable format.
 
 ## Events
@@ -103,7 +104,7 @@ Playback semantics:
 | `track_changed` | `path` | a track was loaded, or the queued track (`set_next`) has started playing |
 | `ended` | | the loaded track played to its end |
 | `devices` | `devices: [{id, name, is_default, capabilities?}]`; `capabilities` is `{exclusive, sample_rates, bit_depths, max_channels}` when the backend can say what the device accepts exclusively | reply to `list_devices` |
-| `output_info` | `device`, `device_name`, `mode`, `sample_rate`, `bit_depth` (32 for float), `float`, `channels`, `converting`, `bit_perfect` (only when true), `fallback_reason` (only after a fallback) | every time the device is (re)opened: a `load` that needs another rate, `set_device`, `set_output`. It is sent before the `ack` of a `load` |
+| `output_info` | `device`, `device_name`, `mode`, `sample_rate`, `bit_depth` (32 for float), `float`, `channels`, `converting`, `bit_perfect` (only when true), `dop` (only when true), `fallback_reason` (only after a fallback) | every time the device is (re)opened: a `load` that needs another rate, `set_device`, `set_output`. It is sent before the `ack` of a `load` |
 | `scanned` | `id`, `path`, and `loudness: {integrated_lufs, loudness_range_lu, sample_peak, true_peak, replaygain_gain_db, duration_ms}` or `error` | one file of a `scan` |
 | `scan_done` | `id`, `album: {integrated_lufs, replaygain_gain_db, peak}` (absent if no file measured) | the last event of a `scan` |
 

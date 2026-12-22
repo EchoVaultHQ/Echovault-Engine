@@ -95,6 +95,11 @@ pub enum Command {
         /// Default false.
         #[serde(default)]
         bit_perfect: bool,
+        /// Send DSD files to the DAC as DSD over PCM instead of converting
+        /// them. Needs exclusive mode and a DAC that understands DoP; check
+        /// `output_info.dop`. Default false.
+        #[serde(default)]
+        dop: bool,
     },
     Shutdown,
 }
@@ -264,6 +269,9 @@ pub struct OutputInfo {
     /// equaliser and ReplayGain are bypassed for this stream.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bit_perfect: bool,
+    /// True when the stream carries DSD over PCM.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dop: bool,
     /// Set when `exclusive` was asked for and the engine fell back to shared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
@@ -433,6 +441,7 @@ mod tests {
                 device: Some("d:1".into()),
                 mode: OutputMode::Exclusive,
                 bit_perfect: false,
+                dop: false,
             }
         );
         // The device may be left out for the default.
@@ -443,6 +452,7 @@ mod tests {
                 device: None,
                 mode: OutputMode::Shared,
                 bit_perfect: false,
+                dop: false,
             }
         );
         let req: Request =
@@ -452,6 +462,7 @@ mod tests {
             req.command,
             Command::SetOutput {
                 bit_perfect: true,
+                dop: false,
                 ..
             }
         ));
@@ -468,6 +479,7 @@ mod tests {
             channels: 2,
             converting: false,
             bit_perfect: false,
+            dop: false,
             fallback_reason: None,
         });
         let json = serde_json::to_string(&info).unwrap();

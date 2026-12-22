@@ -77,6 +77,8 @@ pub struct TrackInfo {
     /// The samples are computed from the source (DSD), not read from it, so
     /// they can never be called bit-perfect.
     pub converted: bool,
+    /// The samples are DSD payloads for DoP (see [`Decoder::set_dop`]).
+    pub dop: bool,
 }
 
 impl TrackInfo {
@@ -218,6 +220,18 @@ impl Decoder {
         }
     }
 
+    /// Switch a DSD file between conversion to PCM and raw DoP payloads,
+    /// keeping the position in time. False (and no change) for other files.
+    pub fn set_dop(&mut self, on: bool) -> bool {
+        match &mut self.inner {
+            Inner::Dsd(d) => {
+                d.set_dop(on);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Index of the next frame [`read`](Self::read) will produce.
     pub fn position_frames(&self) -> u64 {
         match &self.inner {
@@ -338,6 +352,7 @@ impl SymphoniaDecoder {
             total_frames,
             replay_gain,
             converted: false,
+            dop: false,
         };
         let track_id = track.id;
         let start_ts = track.start_ts;

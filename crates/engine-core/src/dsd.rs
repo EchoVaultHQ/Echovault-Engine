@@ -94,8 +94,9 @@ pub struct DsdSource {
     layout: Layout,
     /// DSD bytes per channel that hold audio.
     bytes: u64,
-    /// DSD bytes per channel behind one output frame.
+    /// DSD bytes per channel behind one PCM frame.
     step: u64,
+    dsd_rate: u32,
     /// `table[i * 256 + b]` is what byte `b`, the `i`th of the filter window,
     /// adds to the output.
     table: Vec<f32>,
@@ -196,6 +197,7 @@ impl DsdSource {
                     pairs.iter().map(|(k, v)| (k.as_str(), v.clone())),
                 ),
                 converted: true,
+                dop: false,
             },
             channels: stream.channels as usize,
             lsb_first: stream.lsb_first,
@@ -203,10 +205,34 @@ impl DsdSource {
             layout: stream.layout,
             bytes: stream.bytes,
             step,
+            dsd_rate: stream.rate,
             table: filter_table(TAPS_PER_FRAME * step as usize * 8, stream.rate),
             position: 0,
             scratch: Vec::new(),
         })
+    }
+
+    pub fn set_dop(&mut self, on: bool) {
+        if on == self.info.dop {
+            return;
+        }
+        // Where we are, in DSD bytes, survives the change of frame size.
+        let byte = self.position * self.frame_bytes();
+        self.info.dop = on;
+        self.info.converted = !on;
+        // A DoP frame carries two bytes; a PCM frame stands for `step`.
+        let rate = u64::from(self.dsd_rate) / 8 / self.frame_bytes();
+        self.info.sample_rate = rate as u32;
+        self.info.total_frames = Some(self.bytes / self.frame_bytes());
+        self.position = byte / self.frame_bytes();
+    }
+
+    fn frame_bytes(&self) -> u64 {
+        if self.info.dop {
+            2
+        } else {
+            self.step
+        }
     }
 
     pub fn info(&self) -> &TrackInfo {
@@ -218,7 +244,7 @@ impl DsdSource {
     }
 
     pub fn seek_frames(&mut self, frame: u64) -> Result<(), DecodeError> {
-        self.position = frame.min(self.bytes / self.step);
+        self.position = frame.min(self.bytes / self.frame_bytes());
         Ok(())
     }
 
@@ -270,11 +296,30 @@ impl DsdSource {
             .map_err(|e| DecodeError::Failed(format!("DSD read: {e}")))
     }
 
+    /// The next `frames` DoP payloads: two DSD bytes each, untouched.
+    fn read_payload(&mut self, frames: usize, out: &mut Vec<f32>) -> Result<usize, DecodeError> {
+        let mut input = vec![0u8; frames * 2];
+        let start = out.len();
+        out.resize(start + frames * self.channels, 0.0);
+        for channel in 0..self.channels {
+            self.load(channel, (self.position * 2) as i64, &mut input)?;
+            for (frame, pair) in input.as_chunks::<2>().0.iter().enumerate() {
+                out[start + frame * self.channels + channel] = f32::from(u16::from_be_bytes(*pair));
+            }
+        }
+        self.position += frames as u64;
+        Ok(frames)
+    }
+
     /// Convert the next chunk and append it to `out` as interleaved `f32`.
     pub fn read(&mut self, out: &mut Vec<f32>) -> Result<Option<usize>, DecodeError> {
-        let frames = CHUNK_FRAMES.min(self.bytes / self.step - self.position) as usize;
+        let total = self.bytes / self.frame_bytes();
+        let frames = CHUNK_FRAMES.min(total - self.position) as usize;
         if frames == 0 {
             return Ok(None);
+        }
+        if self.info.dop {
+            return self.read_payload(frames, out).map(Some);
         }
         let window = self.table.len() / 256;
         let step = self.step as usize;

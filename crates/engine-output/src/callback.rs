@@ -24,6 +24,21 @@ fn scale(dst: &mut [f32], src: &[f32], applied: &mut f32, target: f32, step: f32
     }
 }
 
+/// DSD silence, as a DoP payload.
+const DOP_SILENCE: f32 = 0x6969 as f32;
+
+/// Turn 16-bit DSD payloads into DoP words: 24-bit samples whose top byte is
+/// 0x05 and 0xFA on alternate frames. Exact in `f32`.
+fn mark_dop(out: &mut [f32], channels: usize, odd: &mut bool) {
+    for frame in out.chunks_mut(channels) {
+        let marker: i32 = if *odd { 0xFA - 0x100 } else { 0x05 };
+        for s in frame {
+            *s = ((marker << 16) | *s as i32) as f32 / 8_388_608.0;
+        }
+        *odd = !*odd;
+    }
+}
+
 /// The pull side of a stream. Call [`fill`](Self::fill) from the device
 /// callback (or a timer thread). It never locks, allocates or logs.
 pub struct OutputCallback {
@@ -34,6 +49,8 @@ pub struct OutputCallback {
     /// The gain actually in use. `None` until the first audio, which starts at
     /// the requested gain instead of ramping up to it.
     applied: Option<f32>,
+    /// Which DoP marker the next frame takes.
+    dop_odd: bool,
 }
 
 impl OutputCallback {
@@ -44,6 +61,7 @@ impl OutputCallback {
             channels: channels as usize,
             acked: 0,
             applied: None,
+            dop_odd: false,
         }
     }
 
@@ -69,12 +87,26 @@ impl OutputCallback {
             self.shared.flush_acked.store(requested, Ordering::Release);
         }
 
+        let dop = self.shared.dop.load(Ordering::Relaxed);
         if !self.shared.playing.load(Ordering::Relaxed) {
-            out.fill(0.0);
+            if dop {
+                out.fill(DOP_SILENCE);
+                mark_dop(out, self.channels, &mut self.dop_odd);
+            } else {
+                out.fill(0.0);
+            }
             return 0;
         }
 
-        let target = f32::from_bits(self.shared.gain.load(Ordering::Relaxed));
+        // DoP words must arrive as written.
+        let target = if dop {
+            1.0
+        } else {
+            f32::from_bits(self.shared.gain.load(Ordering::Relaxed))
+        };
+        if dop {
+            self.applied = None;
+        }
         let mut applied = self.applied.unwrap_or(target);
         let step = 1.0 / (RAMP_FRAMES * self.channels as f32);
         let want = out.len() - out.len() % self.channels;
@@ -90,7 +122,12 @@ impl OutputCallback {
             }
         }
         self.applied = Some(applied);
-        out[n..].fill(0.0);
+        if dop {
+            out[n..].fill(DOP_SILENCE);
+            mark_dop(out, self.channels, &mut self.dop_odd);
+        } else {
+            out[n..].fill(0.0);
+        }
 
         if n < want && self.shared.input_active.load(Ordering::Relaxed) {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
@@ -100,5 +137,34 @@ impl OutputCallback {
             .frames_played
             .fetch_add(frames as u64, Ordering::Relaxed);
         frames
+    }
+}
+
+#[cfg(test)]
+mod dop_tests {
+    use crate::{new_stream, StreamFormat};
+    use std::time::Duration;
+
+    #[test]
+    fn a_paused_dop_stream_sends_dsd_silence_not_zeros() {
+        let format = StreamFormat {
+            sample_rate: 176_400,
+            channels: 2,
+        };
+        let (stream, mut callback) = new_stream(format, Duration::from_millis(100));
+        stream.set_dop(true);
+        let mut out = [0.0f32; 8];
+        assert_eq!(callback.fill(&mut out), 0);
+        let words: Vec<u32> = out
+            .iter()
+            .map(|&s| (s * 8_388_608.0) as i32 as u32 & 0x00FF_FFFF)
+            .collect();
+        assert_eq!(
+            words,
+            [
+                0x05_6969, 0x05_6969, 0xFA_6969, 0xFA_6969, 0x05_6969, 0x05_6969, 0xFA_6969,
+                0xFA_6969
+            ]
+        );
     }
 }
