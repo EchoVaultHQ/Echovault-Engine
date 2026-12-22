@@ -2460,3 +2460,49 @@ fn two_cue_ranges_of_one_file_join_into_the_whole_file() {
     play_to_end(&mut h);
     assert!(*captured.lock().unwrap() == decode_file("stereo_16_44100.flac"));
 }
+
+fn set_spectrum(h: &mut Harness, bands: u32) {
+    let id = h.send(Command::SetSpectrum { bands });
+    h.expect_ack(id);
+}
+
+/// Play the loaded track to its end and return the spectrum events seen.
+fn spectra_while_playing(h: &mut Harness) -> Vec<Vec<f32>> {
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    let mut seen = Vec::new();
+    loop {
+        match h.next() {
+            Event::Spectrum { bands } => seen.push(bands),
+            Event::Ended => return seen,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn the_spectrum_shows_the_tone_that_is_playing() {
+    let mut h = Harness::with_sink(|| Box::new(NullSink::new(Pace::Realtime)));
+    set_spectrum(&mut h, 16);
+    h.load("sine_16_44100.flac");
+    let seen = spectra_while_playing(&mut h);
+    // Half a second at about 30 a second.
+    assert!((8..=20).contains(&seen.len()), "{}", seen.len());
+    let middle = &seen[seen.len() / 2];
+    assert_eq!(middle.len(), 16);
+    // Bands run from 30 Hz to 16 kHz on a log scale: 440 Hz is in the seventh.
+    let loudest = (0..16).max_by(|&a, &b| middle[a].total_cmp(&middle[b]));
+    assert_eq!(loudest, Some(6), "{middle:?}");
+    // The fixture is a sine of amplitude 0.5, which is -6 dB.
+    assert!((middle[6] + 6.0).abs() < 1.5, "{middle:?}");
+    assert!(middle[15] < -60.0, "{middle:?}");
+}
+
+#[test]
+fn no_spectrum_is_sent_unless_asked_for() {
+    let mut h = Harness::with_sink(|| Box::new(NullSink::new(Pace::Realtime)));
+    set_spectrum(&mut h, 16);
+    set_spectrum(&mut h, 0);
+    h.load("sine_16_44100.flac");
+    assert!(spectra_while_playing(&mut h).is_empty());
+}

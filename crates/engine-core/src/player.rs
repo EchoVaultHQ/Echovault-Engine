@@ -25,6 +25,7 @@ use crate::convert::Converter;
 use crate::decoder::{DecodeError, Decoder, TrackInfo};
 use crate::dsp::{self, Equalizer};
 use crate::replaygain::{self, Mode as ReplayGainMode};
+use crate::spectrum::{self, Tap};
 
 pub type SinkFactory = Box<dyn FnOnce() -> Box<dyn AudioSink> + Send>;
 
@@ -68,6 +69,10 @@ pub enum Msg {
         mode: ReplayGainMode,
         preamp_db: f32,
     },
+    SetSpectrum {
+        id: Option<u64>,
+        bands: u32,
+    },
     ListDevices {
         id: Option<u64>,
     },
@@ -92,6 +97,7 @@ pub enum Msg {
 /// again reopens it.
 pub const IDLE_RELEASE: Duration = Duration::from_secs(10);
 const POSITION_EVERY: Duration = Duration::from_millis(100);
+const SPECTRUM_EVERY: Duration = Duration::from_millis(33);
 const TICK_WHILE_PLAYING: Duration = Duration::from_millis(5);
 /// How much of a queued track is decoded before it is needed.
 const PREBUFFER: Duration = Duration::from_secs(2);
@@ -233,6 +239,7 @@ fn feed(
     replaygain: (ReplayGainMode, f32),
     bit_perfect: bool,
     written_total: &mut u64,
+    tap: &mut Tap,
 ) -> Result<Feed, DecodeError> {
     // Frames are counted in the device's format, which is what the ring holds.
     let channels = usize::from(stream.format().channels);
@@ -271,6 +278,8 @@ fn feed(
         }
         if track.pending_off < track.pending.len() {
             let taken = stream.write(&track.pending[track.pending_off..]);
+            let written = &track.pending[track.pending_off..track.pending_off + taken];
+            tap.push(*written_total, written, channels);
             track.pending_off += taken;
             *written_total += (taken / channels) as u64;
             if track.pending_off < track.pending.len() {
@@ -318,6 +327,11 @@ struct Player {
     bit_perfect_stream: bool,
     /// DoP was asked for; the stream itself says whether it is in use.
     dop: bool,
+    /// Bands per `spectrum` event; 0 sends none.
+    spectrum_bands: usize,
+    /// What was last written to the device, for the spectrum.
+    tap: Tap,
+    last_spectrum_at: Instant,
     stream: Option<OutputStream>,
     /// The format the stream was opened for; the device may run another.
     stream_request: Option<StreamFormat>,
@@ -356,6 +370,9 @@ pub fn run(factory: SinkFactory, rx: Receiver<Msg>, events: Sender<Event>, idle_
         bit_perfect: false,
         bit_perfect_stream: false,
         dop: false,
+        spectrum_bands: 0,
+        tap: Tap::default(),
+        last_spectrum_at: Instant::now(),
         stream: None,
         stream_request: None,
         track: None,
@@ -454,6 +471,10 @@ impl Player {
                 replay_gain,
                 cue,
             } => self.set_next(id, path, replay_gain, cue),
+            Msg::SetSpectrum { id, bands } => {
+                self.spectrum_bands = (bands as usize).min(spectrum::MAX_BANDS);
+                self.ack(id);
+            }
             Msg::SetVolume { id, volume } => {
                 self.volume = volume.clamp(0.0, 1.0);
                 if let Some(stream) = &self.stream {
@@ -609,6 +630,8 @@ impl Player {
             stream.set_detail(detail);
         }
         let device_format = stream.format();
+        // Two seconds is far more than any output buffers ahead.
+        self.tap.reset(device_format.sample_rate as usize * 2);
         // DoP needs the words to arrive bit for bit, so there is no converting
         // and no shared mode: the caller falls back to PCM.
         if dop {
@@ -1056,6 +1079,27 @@ impl Player {
         }
     }
 
+    /// The spectrum of what the device is playing now, if asked for and due.
+    /// The level is that of the file after ReplayGain and the equaliser; the
+    /// volume, applied at the device, is left out.
+    fn emit_spectrum(&mut self) {
+        if self.spectrum_bands == 0 || self.last_spectrum_at.elapsed() < SPECTRUM_EVERY {
+            return;
+        }
+        let Some(stream) = self.stream.as_ref().filter(|s| !s.is_dop()) else {
+            return;
+        };
+        if !stream.flush_done() {
+            return;
+        }
+        let Some(window) = self.tap.window(stream.frames_played()) else {
+            return;
+        };
+        self.last_spectrum_at = Instant::now();
+        let bands = spectrum::bands(&window, stream.format().sample_rate, self.spectrum_bands);
+        self.emit(Event::Spectrum { bands });
+    }
+
     fn emit_position(&self) {
         let Some(track) = &self.track else { return };
         let rate = u64::from(track.info.sample_rate);
@@ -1082,6 +1126,8 @@ impl Player {
             self.emit(Event::Ended);
             return;
         }
+
+        self.emit_spectrum();
 
         if self.last_position_at.elapsed() >= POSITION_EVERY {
             self.last_position_at = Instant::now();
@@ -1111,6 +1157,7 @@ impl Player {
             eq,
             replaygain,
             bit_perfect_stream,
+            tap,
             ..
         } = self;
         let (Some(current), Some(stream)) = (track.as_mut(), stream.as_mut()) else {
@@ -1126,7 +1173,9 @@ impl Player {
             let bypass = *bit_perfect_stream
                 && current.converter.is_passthrough()
                 && !current.info.converted;
-            if let Feed::RingFull = feed(current, stream, eq, *replaygain, bypass, written_total)? {
+            if let Feed::RingFull =
+                feed(current, stream, eq, *replaygain, bypass, written_total, tap)?
+            {
                 return Ok(());
             }
         }
@@ -1138,7 +1187,7 @@ impl Player {
                     && queued.converter.is_passthrough()
                     && !queued.info.converted;
                 if let Feed::RingFull =
-                    feed(queued, stream, eq, *replaygain, bypass, written_total)?
+                    feed(queued, stream, eq, *replaygain, bypass, written_total, tap)?
                 {
                     return Ok(());
                 }
