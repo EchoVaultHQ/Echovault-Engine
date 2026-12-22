@@ -16,6 +16,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, RawValue, StandardTag};
 use symphonia::core::units::{TimeBase, Timestamp};
 
+use crate::dsf::{self, DsfSource};
 use crate::replaygain::Tags as ReplayGainTags;
 use crate::wavpack::{self, WavPackSource};
 
@@ -73,6 +74,9 @@ pub struct TrackInfo {
     pub total_frames: Option<u64>,
     /// ReplayGain / R128 loudness tags, if the file has any.
     pub replay_gain: ReplayGainTags,
+    /// The samples are computed from the source (DSD), not read from it, so
+    /// they can never be called bit-perfect.
+    pub converted: bool,
 }
 
 impl TrackInfo {
@@ -82,8 +86,8 @@ impl TrackInfo {
     }
 }
 
-/// One open file. WavPack has its own decoder (symphonia has none); everything
-/// else goes through symphonia.
+/// One open file. WavPack and DSF have their own decoders (symphonia has
+/// neither); everything else goes through symphonia.
 pub struct Decoder {
     inner: Inner,
 }
@@ -91,6 +95,7 @@ pub struct Decoder {
 enum Inner {
     Symphonia(Box<SymphoniaDecoder>),
     WavPack(Box<WavPackSource>),
+    Dsf(Box<DsfSource>),
 }
 
 struct SymphoniaDecoder {
@@ -197,6 +202,8 @@ impl Decoder {
     pub fn open(path: &Path) -> Result<Decoder, DecodeError> {
         let inner = if wavpack::recognises(path) {
             Inner::WavPack(Box::new(WavPackSource::open(path)?))
+        } else if dsf::recognises(path) {
+            Inner::Dsf(Box::new(DsfSource::open(path)?))
         } else {
             Inner::Symphonia(Box::new(SymphoniaDecoder::open(path)?))
         };
@@ -207,6 +214,7 @@ impl Decoder {
         match &self.inner {
             Inner::Symphonia(d) => d.info(),
             Inner::WavPack(d) => d.info(),
+            Inner::Dsf(d) => d.info(),
         }
     }
 
@@ -215,6 +223,7 @@ impl Decoder {
         match &self.inner {
             Inner::Symphonia(d) => d.position_frames(),
             Inner::WavPack(d) => d.position_frames(),
+            Inner::Dsf(d) => d.position_frames(),
         }
     }
 
@@ -223,6 +232,7 @@ impl Decoder {
         match &mut self.inner {
             Inner::Symphonia(d) => d.seek_frames(frame),
             Inner::WavPack(d) => d.seek_frames(frame),
+            Inner::Dsf(d) => d.seek_frames(frame),
         }
     }
 
@@ -233,6 +243,7 @@ impl Decoder {
         match &mut self.inner {
             Inner::Symphonia(d) => d.read(out),
             Inner::WavPack(d) => d.read(out),
+            Inner::Dsf(d) => d.read(out),
         }
     }
 }
@@ -326,6 +337,7 @@ impl SymphoniaDecoder {
             bit_depth: params.bits_per_sample.or_else(|| alac_bit_depth(params)),
             total_frames,
             replay_gain,
+            converted: false,
         };
         let track_id = track.id;
         let start_ts = track.start_ts;

@@ -505,6 +505,7 @@ impl Player {
         &mut self,
         format: StreamFormat,
         bit_depth: Option<u32>,
+        converted: bool,
     ) -> Result<(), SinkError> {
         fn request(
             format: StreamFormat,
@@ -570,10 +571,12 @@ impl Player {
         let device_format = stream.format();
         // Bit-perfect holds only if nothing between the decoder and the device
         // changes the samples: exclusive, no conversion, and the device is at
-        // least as deep as the file (24 assumed when the file does not say).
+        // least as deep as the file (24 assumed when the file does not say). A
+        // converted source (DSD) never qualifies.
         let detail = stream.detail().clone();
         self.bit_perfect_stream = self.bit_perfect
             && detail.mode == OutputMode::Exclusive
+            && !converted
             && device_format == format
             && u32::from(detail.bit_depth) >= bit_depth.unwrap_or(24);
         stream.set_gain(self.stream_gain());
@@ -665,7 +668,7 @@ impl Player {
             }
         } else {
             self.stream = None;
-            if let Err(e) = self.open_stream(format, info.bit_depth) {
+            if let Err(e) = self.open_stream(format, info.bit_depth, info.converted) {
                 self.fail(id, ErrorCode::DeviceFailed, e.to_string());
                 return;
             }
@@ -872,7 +875,7 @@ impl Player {
             let resume_at = self.current_frame();
             self.mute_before_close();
             self.stream = None;
-            if let Err(e) = self.open_stream(format, track_info.bit_depth) {
+            if let Err(e) = self.open_stream(format, track_info.bit_depth, track_info.converted) {
                 self.set_state(State::Stopped);
                 self.fail(id, ErrorCode::DeviceFailed, e.to_string());
                 return false;
@@ -1020,7 +1023,9 @@ impl Player {
             return Ok(());
         }
         if current.end_at.is_none() {
-            let bypass = *bit_perfect_stream && current.converter.is_passthrough();
+            let bypass = *bit_perfect_stream
+                && current.converter.is_passthrough()
+                && !current.info.converted;
             if let Feed::RingFull = feed(current, stream, eq, *replaygain, bypass, written_total)? {
                 return Ok(());
             }
@@ -1029,7 +1034,9 @@ impl Player {
         match next.as_mut() {
             Some(queued) if queued.end_at.is_none() => {
                 queued.start_at = join;
-                let bypass = *bit_perfect_stream && queued.converter.is_passthrough();
+                let bypass = *bit_perfect_stream
+                    && queued.converter.is_passthrough()
+                    && !queued.info.converted;
                 if let Feed::RingFull =
                     feed(queued, stream, eq, *replaygain, bypass, written_total)?
                 {

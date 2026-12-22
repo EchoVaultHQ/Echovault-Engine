@@ -2,6 +2,9 @@
 //! output side. No sound card: the sinks here pull from the same ring buffer
 //! a real device would.
 
+#[path = "common/dsf.rs"]
+mod dsf;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -2181,4 +2184,71 @@ fn a_shared_device_is_never_released_when_idle() {
     // No second output_info: the stream was never reopened.
     h.next();
     assert_eq!(h.infos.borrow().len(), 1);
+}
+
+#[test]
+fn bit_perfect_is_not_claimed_for_dsd_converted_to_pcm() {
+    let path = dsf::Dsf::new(2_822_400, &[1_000.0], 0.1).write("player.dsf");
+    let (mut h, _captured) = capture_harness();
+    bit_perfect_command(&mut h, OutputMode::Exclusive, true);
+    let id = h.send(Command::Load {
+        path: path.to_string_lossy().into_owned(),
+        replay_gain: None,
+    });
+    h.expect_ack(id);
+    h.until(|e| matches!(e, Event::TrackChanged { .. }));
+    let info = h.last_info();
+    assert_eq!(info.sample_rate, 176_400);
+    assert!(!info.bit_perfect, "{info:?}");
+}
+
+#[test]
+fn dsd_queued_behind_a_bit_perfect_track_is_still_processed() {
+    // A 24-bit mono WAV at the rate DSD converts to, so the join needs no
+    // resampling and only the source being DSD tells the two apart.
+    let data = vec![0u8; 3 * 17_640];
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    for v in [16u32, 0x0001_0001, 176_400, 3 * 176_400, 0x0018_0003] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    let first = dsf::write_bytes("join.wav", &wav);
+    let second = dsf::Dsf::new(2_822_400, &[1_000.0], 0.1).write("join.dsf");
+
+    let (mut h, captured) = capture_harness();
+    bit_perfect_command(&mut h, OutputMode::Exclusive, true);
+    let id = h.send(Command::SetEq {
+        gains_db: vec![6.0; 10],
+    });
+    h.expect_ack(id);
+    let id = h.send(Command::Load {
+        path: first.to_string_lossy().into_owned(),
+        replay_gain: None,
+    });
+    h.expect_ack(id);
+    h.until(|e| matches!(e, Event::TrackChanged { .. }));
+    assert!(h.last_info().bit_perfect);
+    let id = h.send(Command::SetNext {
+        path: Some(second.to_string_lossy().into_owned()),
+        replay_gain: None,
+    });
+    h.expect_ack(id);
+    let id = h.send(Command::Play);
+    h.expect_ack(id);
+    h.until(|e| *e == Event::Ended);
+
+    let mut plain = Vec::new();
+    let mut decoder = Decoder::open(&second).unwrap();
+    while decoder.read(&mut plain).unwrap().is_some() {}
+    let got = captured.lock().unwrap();
+    assert_eq!(got.len(), 17_640 + plain.len());
+    assert!(
+        got[17_640..] != plain[..],
+        "the equaliser must apply to DSD"
+    );
 }
