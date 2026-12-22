@@ -111,6 +111,7 @@ impl WavPackSource {
                 bit_depth: Some(bits as u32),
                 total_frames: (total >= 0).then_some(total as u64),
                 replay_gain,
+                converted: false,
             },
             channels,
             bits: bits as u32,

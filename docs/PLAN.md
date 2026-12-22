@@ -174,9 +174,9 @@ device showing 96 kHz/24-bit, and returning to shared mode restores the system.
 
 ### Phase 4: DSD and extras
 
-- [ ] `.dsf` and `.dff` parsers (DSD64/128/256), seek, metadata (ID3 in DSF)
+- [ ] `.dsf` and `.dff` parsers (DSD64/128/256), seek, metadata (ID3 in DSF). Done: `.dsf` playback and exact seeks (`engine-core/src/dsf.rs`), tested with generated files. To do: `.dff`, ID3 tags, and a real-world file
 - [ ] DoP packing (24-bit PCM carrier at DSD rate / 16 with 0x05/0xFA markers) for DACs that support it. Only valid in exclusive mode with no DSP; add `dop` to `output_info`
-- [ ] DSD to PCM fallback with a decimation FIR for shared mode or DACs without DoP
+- [x] DSD to PCM fallback with a decimation FIR for shared mode or DACs without DoP. 176.4 kHz (192 kHz for the 48 kHz family), 24-bit, unity gain (DSD 0 dB is -6 dBFS), 50 kHz low-pass; never reported as bit-perfect. Not yet checked by ear or benchmarked
 - [ ] CUE sheet support (single-file albums): parse `.cue`, expose virtual tracks with start/end offsets. Needs scanner and DB changes in the app (a track row per cue entry with an offset)
 - [ ] Spectrum / waveform feed: `analysis` command that returns an overview waveform and optionally streams FFT bins
 - [ ] DR meter, ABX comparator (needs two synchronised sinks or fast switching), audio integrity check (decode full file, compare against FLAC MD5)

@@ -6,6 +6,7 @@
 
 pub mod convert;
 pub mod decoder;
+pub mod dsf;
 pub mod dsp;
 pub mod loudness;
 pub mod mp4_gapless;
