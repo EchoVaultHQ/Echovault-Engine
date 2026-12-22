@@ -221,3 +221,51 @@ fn a_damaged_tag_is_ignored() {
         assert!(Decoder::open(&path).unwrap().info().replay_gain.is_empty());
     }
 }
+
+#[test]
+fn a_dff_gives_the_same_audio_as_the_dsf_of_the_same_signal() {
+    let file = Dsf::new(DSD64, &[1_000.0, 3_000.0], 0.1);
+    let (want, _) = decode(&file.write("same.dsf"));
+    let (got, mut dec) = decode(&write_bytes("same.dff", &file.dff(b"DSD ")));
+    assert_eq!(dec.info().sample_rate, 176_400);
+    assert_eq!(dec.info().channels, 2);
+    assert!(dec.info().converted);
+    assert!(got == want);
+    dec.seek_frames(9_999).unwrap();
+    let mut tail = Vec::new();
+    while dec.read(&mut tail).unwrap().is_some() {}
+    assert!(tail == want[9_999 * 2..]);
+}
+
+#[test]
+fn a_dff_reads_replay_gain_from_an_id3_chunk() {
+    let mut bytes = Dsf::new(DSD64, &[1_000.0], 0.02).dff(b"DSD ");
+    let tag = id3(3, 0, &[("replaygain_track_gain", "-3.00 dB")]);
+    bytes.extend(dsf::chunk(b"ID3 ", &tag));
+    let size = (bytes.len() - 12) as u64;
+    bytes[4..12].copy_from_slice(&size.to_be_bytes());
+    let dec = Decoder::open(&write_bytes("tagged.dff", &bytes)).unwrap();
+    assert_eq!(dec.info().replay_gain.track_gain_db, Some(-3.0));
+}
+
+#[test]
+fn compressed_and_damaged_dff_files_are_errors_not_panics() {
+    let file = Dsf::new(DSD64, &[1_000.0], 0.02);
+    let good = file.dff(b"DSD ");
+    let mut huge_chunk = good.clone();
+    huge_chunk[20..28].copy_from_slice(&u64::MAX.to_be_bytes());
+    let cases = [
+        ("dst", file.dff(b"DST ")),
+        ("header-only", good[..20].to_vec()),
+        ("huge-chunk", huge_chunk),
+    ];
+    for (name, bytes) in cases {
+        match Decoder::open(&write_bytes(&format!("{name}.dff"), &bytes)) {
+            Err(DecodeError::Unsupported(_) | DecodeError::Failed(_)) => {}
+            other => panic!("{name}: {:?}", other.map(|d| d.info().clone())),
+        }
+    }
+    // Cut off in the audio: what is there still plays.
+    let (out, _) = decode(&write_bytes("cut.dff", &good[..good.len() - 1_000]));
+    assert!(!out.is_empty());
+}
