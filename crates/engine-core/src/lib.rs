@@ -4,6 +4,7 @@
 //! every later event (position, track_changed, ended) comes out of the event
 //! channel given to [`Engine::new`], so a single writer can own stdout.
 
+pub mod analysis;
 pub mod convert;
 pub mod cue;
 pub mod decoder;
@@ -40,9 +41,16 @@ pub struct Engine {
     cancel: Arc<AtomicBool>,
 }
 
-struct ScanJob {
-    id: Option<u64>,
-    paths: Vec<String>,
+enum ScanJob {
+    Loudness {
+        id: Option<u64>,
+        paths: Vec<String>,
+    },
+    Analyze {
+        id: Option<u64>,
+        path: String,
+        points: usize,
+    },
 }
 
 /// More paths than this in one `scan` is a mistake (batch them).
@@ -51,12 +59,35 @@ const MAX_SCAN_PATHS: usize = 5000;
 /// Measure each file of each job in turn, reporting as it goes.
 fn scan_worker(jobs: Receiver<ScanJob>, events: Sender<Event>, cancel: Arc<AtomicBool>) {
     for job in jobs {
+        let (id, paths) = match job {
+            ScanJob::Loudness { id, paths } => (id, paths),
+            ScanJob::Analyze { id, path, points } => {
+                let report = analysis::analyze(Path::new(&path), points, &cancel);
+                let (waveform, dr, integrity, error) = match report {
+                    Ok(None) => return,
+                    Ok(Some(r)) => (r.waveform, r.dr, Some(r.integrity), None),
+                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+                };
+                let event = Event::Analysis {
+                    id,
+                    path,
+                    waveform,
+                    dr,
+                    integrity,
+                    error,
+                };
+                if events.send(event).is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
         let mut measured = Vec::new();
-        for path in &job.paths {
+        for path in &paths {
             let event = match loudness::measure(Path::new(path), &cancel) {
                 Err(loudness::ScanError::Cancelled) => return,
                 Err(e) => Event::Scanned {
-                    id: job.id,
+                    id,
                     path: path.clone(),
                     loudness: None,
                     error: Some(e.to_string()),
@@ -65,14 +96,14 @@ fn scan_worker(jobs: Receiver<ScanJob>, events: Sender<Event>, cancel: Arc<Atomi
                     Ok(l) => {
                         measured.push(m);
                         Event::Scanned {
-                            id: job.id,
+                            id,
                             path: path.clone(),
                             loudness: Some(l),
                             error: None,
                         }
                     }
                     Err(why) => Event::Scanned {
-                        id: job.id,
+                        id,
                         path: path.clone(),
                         loudness: None,
                         error: Some(why),
@@ -84,7 +115,7 @@ fn scan_worker(jobs: Receiver<ScanJob>, events: Sender<Event>, cancel: Arc<Atomi
             }
         }
         let album = loudness::album(&measured.iter().collect::<Vec<_>>());
-        if events.send(Event::ScanDone { id: job.id, album }).is_err() {
+        if events.send(Event::ScanDone { id, album }).is_err() {
             return;
         }
     }
@@ -263,6 +294,10 @@ impl Engine {
                 },
             ),
             Command::Scan { paths } => self.scan(id, paths),
+            Command::Analyze { path, points } => {
+                let points = points.map_or(analysis::DEFAULT_POINTS, |p| p as usize);
+                self.queue_job(ScanJob::Analyze { id, path, points });
+            }
             Command::Shutdown => {
                 self.shutdown(id);
                 return true;
@@ -280,6 +315,11 @@ impl Engine {
             });
             return;
         }
+        self.queue_job(ScanJob::Loudness { id, paths });
+    }
+
+    /// Hand a job to the scanner thread, starting it on the first one.
+    fn queue_job(&mut self, job: ScanJob) {
         if self.scanner.is_none() {
             let (tx, rx) = mpsc::channel();
             let (events, cancel) = (self.events.clone(), self.cancel.clone());
@@ -290,7 +330,7 @@ impl Engine {
             self.scanner = Some((tx, handle));
         }
         if let Some((tx, _)) = &self.scanner {
-            let _ = tx.send(ScanJob { id, paths });
+            let _ = tx.send(job);
         }
     }
 
