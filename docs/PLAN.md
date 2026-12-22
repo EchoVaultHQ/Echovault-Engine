@@ -180,7 +180,7 @@ device showing 96 kHz/24-bit, and returning to shared mode restores the system.
 - [ ] CUE sheet support (single-file albums): parse `.cue`, expose virtual tracks with start/end offsets. Needs scanner and DB changes in the app (a track row per cue entry with an offset). Engine done (`read_cue`, `cue` on `load`/`set_next`); the app part is still to do
 - [x] Spectrum / waveform feed: `analyze` returns an overview waveform, `set_spectrum` streams FFT bands. The app has nothing that draws them yet
 - [ ] DR meter, ABX comparator (needs two synchronised sinks or fast switching), audio integrity check (decode full file, compare against FLAC MD5). DR and integrity done (`analyze`); the DR figure has not been compared with another DR meter. ABX is left until the app has a design for it
-- [ ] Revisit ASIO and Windows ARM
+- [ ] Revisit ASIO and Windows ARM. ASIO stays deferred (its SDK licence has not been read). Windows ARM is built and tested in CI; it is not in the release matrix yet
 
 ## 6. Protocol evolution
 
