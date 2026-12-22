@@ -64,6 +64,14 @@ pub enum Command {
     Scan {
         paths: Vec<String>,
     },
+    /// Decode a file without playing it: waveform overview, DR score and FLAC
+    /// integrity, answered by one `analysis` event. Queues with `scan`.
+    Analyze {
+        path: String,
+        /// How many waveform points (default 1000, at most 4000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        points: Option<u32>,
+    },
     /// Linear 0.0..=1.0. The engine applies the perceptual taper.
     SetVolume {
         volume: f32,
@@ -209,6 +217,19 @@ pub enum Event {
         id: Option<u64>,
         sheet: CueSheet,
     },
+    Analysis {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        path: String,
+        /// Peak levels (0 to 1) along the file; empty on error.
+        waveform: Vec<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dr: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrity: Option<Integrity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     Scanned {
         id: Option<u64>,
         path: String,
@@ -297,6 +318,17 @@ pub struct CueSheet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub performer: Option<String>,
     pub tracks: Vec<CueTrack>,
+}
+
+/// Whether a file's audio still matches the checksum stored in it (FLAC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Integrity {
+    Ok,
+    Corrupt,
+    NoChecksum,
+    /// Not a format with a checksum.
+    Unsupported,
 }
 
 /// The state of the open output stream.

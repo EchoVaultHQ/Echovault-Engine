@@ -179,7 +179,7 @@ device showing 96 kHz/24-bit, and returning to shared mode restores the system.
 - [x] DSD to PCM fallback with a decimation FIR for shared mode or DACs without DoP. 176.4 kHz (192 kHz for the 48 kHz family), 24-bit, unity gain (DSD 0 dB is -6 dBFS), 50 kHz low-pass; never reported as bit-perfect. Not yet checked by ear or benchmarked
 - [ ] CUE sheet support (single-file albums): parse `.cue`, expose virtual tracks with start/end offsets. Needs scanner and DB changes in the app (a track row per cue entry with an offset). Engine done (`read_cue`, `cue` on `load`/`set_next`); the app part is still to do
 - [ ] Spectrum / waveform feed: `analysis` command that returns an overview waveform and optionally streams FFT bins
-- [ ] DR meter, ABX comparator (needs two synchronised sinks or fast switching), audio integrity check (decode full file, compare against FLAC MD5)
+- [ ] DR meter, ABX comparator (needs two synchronised sinks or fast switching), audio integrity check (decode full file, compare against FLAC MD5). DR and integrity done (`analyze`); the DR figure has not been compared with another DR meter. ABX is left until the app has a design for it
 - [ ] Revisit ASIO and Windows ARM
 
 ## 6. Protocol evolution
