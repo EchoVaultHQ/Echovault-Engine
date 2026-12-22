@@ -17,6 +17,7 @@ pub mod loudness;
 pub mod mp4_gapless;
 mod player;
 pub mod replaygain;
+pub mod spectrum;
 pub mod wavpack;
 
 use std::path::Path;
@@ -256,6 +257,7 @@ impl Engine {
                     });
                 }
             }
+            Command::SetSpectrum { bands } => self.forward(id, Msg::SetSpectrum { id, bands }),
             Command::ListDevices => self.forward(id, Msg::ListDevices { id }),
             Command::SetDevice { device } => self.forward(id, Msg::SetDevice { id, device }),
             Command::SetOutput {

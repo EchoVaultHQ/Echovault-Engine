@@ -72,6 +72,11 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         points: Option<u32>,
     },
+    /// Send `spectrum` events while playing, with this many bands (at most
+    /// 64); 0 stops them.
+    SetSpectrum {
+        bands: u32,
+    },
     /// Linear 0.0..=1.0. The engine applies the perceptual taper.
     SetVolume {
         volume: f32,
@@ -229,6 +234,11 @@ pub enum Event {
         integrity: Option<Integrity>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// Levels of the audio being played, in dB (0 is a full-scale sine),
+    /// lowest band first. About 30 a second.
+    Spectrum {
+        bands: Vec<f32>,
     },
     Scanned {
         id: Option<u64>,
