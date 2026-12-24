@@ -2,9 +2,13 @@ name: Release
 
 # Tag vX.Y.Z to build the engine for every platform and publish a GitHub
 # release with archives, per-file sha256 and engine-manifest.json.
+# Linux and Windows are required. If macOS fails (GitHub's arm64 runners are
+# sometimes unavailable) the release is published without it; re-run the failed
+# job to add it.
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch: # build only, to check the three platforms
 
 permissions:
   contents: write
@@ -16,6 +20,7 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -52,12 +57,15 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Require the Linux and Windows builds
+        run: test -f dist/echovault-engine-linux-x64 && test -f dist/echovault-engine-win32-x64.exe
       - name: Write manifest and checksums
         run: |
           cd dist
