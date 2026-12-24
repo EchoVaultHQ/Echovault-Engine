@@ -308,28 +308,37 @@ fn scan_reports_each_file_in_order_then_the_album() {
 }
 
 #[test]
-fn scans_queue_in_order_and_an_empty_scan_is_refused() {
+fn separate_scans_run_side_by_side_and_an_empty_scan_is_refused() {
     let mut h = Host::new();
-    let a = wav("q_a.wav", 48_000, 2, 5.0, -20.0);
-    let b = wav("q_b.wav", 48_000, 2, 5.0, -30.0);
-    h.send(1, Command::Scan { paths: vec![s(&a)] });
-    h.send(2, Command::Scan { paths: vec![s(&b)] });
-    let mut order = Vec::new();
-    for _ in 0..4 {
+    let long = wav("p_long.wav", 48_000, 2, 40.0, -20.0);
+    let short = wav("p_short.wav", 48_000, 2, 1.0, -30.0);
+    h.send(
+        1,
+        Command::Scan {
+            paths: vec![s(&long)],
+        },
+    );
+    h.send(
+        2,
+        Command::Scan {
+            paths: vec![s(&short)],
+        },
+    );
+    let mut done = Vec::new();
+    let mut measured = Vec::new();
+    while done.len() < 2 {
         match h.next() {
-            Event::Scanned { id, loudness, .. } => order.push((
+            Event::Scanned { id, loudness, .. } => measured.push((
                 id.unwrap(),
                 loudness.unwrap().integrated_lufs.round() as i32,
-                false,
             )),
-            Event::ScanDone { id, .. } => order.push((id.unwrap(), 0, true)),
+            Event::ScanDone { id, .. } => done.push(id.unwrap()),
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(
-        order,
-        vec![(1, -20, false), (1, 0, true), (2, -30, false), (2, 0, true)]
-    );
+    // The short one does not wait for the long one queued ahead of it.
+    assert_eq!(done, vec![2, 1]);
+    assert_eq!(measured, vec![(2, -30), (1, -20)]);
 
     h.send(3, Command::Scan { paths: vec![] });
     match h.next() {
