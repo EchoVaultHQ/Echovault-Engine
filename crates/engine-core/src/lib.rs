@@ -26,6 +26,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 
 use echovault_protocol::{Command, ErrorCode, Event, Request, PROTOCOL_VERSION};
@@ -39,7 +40,7 @@ pub struct Engine {
     events: Sender<Event>,
     player: Option<(Sender<Msg>, JoinHandle<()>)>,
     /// Loudness scans run on their own thread, started with the first one.
-    scanner: Option<(Sender<ScanJob>, JoinHandle<()>)>,
+    scanner: Option<(Sender<ScanJob>, Vec<JoinHandle<()>>)>,
     library: Option<JoinHandle<()>>,
     /// Set when the engine stops, so that a long scan ends at its next packet.
     cancel: Arc<AtomicBool>,
@@ -60,9 +61,24 @@ enum ScanJob {
 /// More paths than this in one `scan` is a mistake (batch them).
 const MAX_SCAN_PATHS: usize = 5000;
 
-/// Measure each file of each job in turn, reporting as it goes.
-fn scan_worker(jobs: Receiver<ScanJob>, events: Sender<Event>, cancel: Arc<AtomicBool>) {
-    for job in jobs {
+/// How many loudness scans or analyses run at once: half the cores, so playback
+/// keeps headroom, and at most 4, because more would thrash a hard disk.
+fn scan_workers() -> usize {
+    thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4))
+}
+
+/// Measure each file of each job in turn, reporting as it goes. Several of these
+/// share one queue, so jobs finish in any order.
+fn scan_worker(
+    jobs: Arc<Mutex<Receiver<ScanJob>>>,
+    events: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+) {
+    loop {
+        // The lock is only for taking the next job, not for running it.
+        let Ok(job) = jobs.lock().unwrap().recv() else {
+            return;
+        };
         let (id, paths) = match job {
             ScanJob::Loudness { id, paths } => (id, paths),
             ScanJob::Analyze { id, path, points } => {
@@ -359,12 +375,18 @@ impl Engine {
     fn queue_job(&mut self, job: ScanJob) {
         if self.scanner.is_none() {
             let (tx, rx) = mpsc::channel();
-            let (events, cancel) = (self.events.clone(), self.cancel.clone());
-            let handle = thread::Builder::new()
-                .name("scanner".into())
-                .spawn(move || scan_worker(rx, events, cancel))
-                .expect("spawn scanner thread");
-            self.scanner = Some((tx, handle));
+            let rx = Arc::new(Mutex::new(rx));
+            let handles = (0..scan_workers())
+                .map(|_| {
+                    let (jobs, events, cancel) =
+                        (rx.clone(), self.events.clone(), self.cancel.clone());
+                    thread::Builder::new()
+                        .name("scanner".into())
+                        .spawn(move || scan_worker(jobs, events, cancel))
+                        .expect("spawn scanner thread")
+                })
+                .collect();
+            self.scanner = Some((tx, handles));
         }
         if let Some((tx, _)) = &self.scanner {
             let _ = tx.send(job);
@@ -374,9 +396,11 @@ impl Engine {
     /// End the scanner: stop at the next packet and wait for the thread.
     fn stop_scanner(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if let Some((tx, handle)) = self.scanner.take() {
+        if let Some((tx, handles)) = self.scanner.take() {
             drop(tx);
-            let _ = handle.join();
+            for handle in handles {
+                let _ = handle.join();
+            }
         }
         if let Some(handle) = self.library.take() {
             let _ = handle.join();
