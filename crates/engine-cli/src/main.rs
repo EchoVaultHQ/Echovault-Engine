@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
 use std::thread;
 
-use echovault_core::{Engine, ENGINE_VERSION};
+use echovault_core::{Engine, ENGINE_VERSION, WORKER_THREAD};
 use echovault_output::{AudioSink, NullSink, Pace, PlatformSink};
 use echovault_protocol::{ErrorCode, Event, Request};
 
@@ -71,6 +71,16 @@ fn emit(out: &mut impl Write, event: &Event) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    // A panic ends the process, so the app sees it and restarts the engine. The
+    // exception is a library worker, which reports the bad file and carries on.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if thread::current().name() != Some(WORKER_THREAD) {
+            std::process::abort();
+        }
+    }));
+
     let args = match parse_args(std::env::args().skip(1)) {
         Parsed::Run(args) => args,
         Parsed::Exit(code) => std::process::exit(code),

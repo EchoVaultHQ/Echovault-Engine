@@ -20,4 +20,5 @@ echovault-output = { path = "crates/engine-output", default-features = false }
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# Unwinding lets library_scan survive a parser panic; main() aborts on all others.
+panic = "unwind"

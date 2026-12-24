@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -70,7 +71,7 @@ pub fn run(scan: Scan, emit: &mut dyn FnMut(Event), cancel: &AtomicBool) {
         let results: Vec<Mutex<Option<Event>>> = chunk.iter().map(|_| Mutex::new(None)).collect();
         thread::scope(|s| {
             for _ in 0..threads.min(chunk.len()) {
-                s.spawn(|| loop {
+                let work = || loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((path, found)) = chunk.get(i) else {
                         break;
@@ -78,9 +79,15 @@ pub fn run(scan: Scan, emit: &mut dyn FnMut(Event), cancel: &AtomicBool) {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let event = describe(&scan, path, found, known.get(path.as_str()).copied());
+                    let event = guard(scan.id, path, || {
+                        describe(&scan, path, found, known.get(path.as_str()).copied())
+                    });
                     *results[i].lock().unwrap() = Some(event);
-                });
+                };
+                thread::Builder::new()
+                    .name(WORKER_THREAD.into())
+                    .spawn_scoped(s, work)
+                    .expect("spawn library worker");
             }
         });
         // A cancelled scan must not look complete.
@@ -95,6 +102,42 @@ pub fn run(scan: Scan, emit: &mut dyn FnMut(Event), cancel: &AtomicBool) {
     }
     emit(Event::LibraryDone { id });
 }
+
+/// A parser that panics on one broken file must not end the whole scan.
+fn guard(id: Option<u64>, path: &str, work: impl FnOnce() -> Event) -> Event {
+    panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Event::LibraryError {
+        id,
+        path: path.to_owned(),
+        message: "the file could not be parsed".into(),
+    })
+}
+
+/// Symphonia guesses the length of an MP3 with no Xing, Info or VBRI header.
+fn mp3_length_is_a_guess(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut head = [0u8; 10];
+    file.read_exact(&mut head)?;
+    // An ID3v2 tag states its size in four bytes of seven bits each.
+    let start = if head.starts_with(b"ID3") {
+        10 + head[6..10]
+            .iter()
+            .fold(0u64, |n, &b| n << 7 | u64::from(b & 0x7f))
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut frame = Vec::with_capacity(200);
+    file.take(200).read_to_end(&mut frame)?;
+    // Frame sync, layer III (which tells it from AAC and from other formats).
+    let mp3 = frame.len() > 1 && frame[0] == 0xff && frame[1] & 0xe6 == 0xe2;
+    Ok(mp3
+        && !frame
+            .windows(4)
+            .any(|w| w == b"Xing" || w == b"Info" || w == b"VBRI"))
+}
+
+/// Worker threads carry this name; the binary lets a panic on them unwind.
+pub const WORKER_THREAD: &str = "library-worker";
 
 /// `ECHOVAULT_SCAN_THREADS`, else up to 4: more would thrash a hard disk.
 fn threads() -> usize {
@@ -215,6 +258,9 @@ fn sha256(path: &Path) -> io::Result<String> {
 /// `None` when the file cannot be read or does not say how long it is; the app
 /// then reads it with its own parser rather than store a length of 0.
 fn read_tags(path: &Path, cover_dir: &str, hash: &str, size: u64) -> Option<LibraryTags> {
+    if mp3_length_is_a_guess(path).unwrap_or(false) {
+        return None;
+    }
     let info = Decoder::open(path).ok()?.info().clone();
     let duration = info.duration_ms().filter(|&ms| ms > 0)? as f64 / 1000.0;
 
@@ -524,5 +570,22 @@ mod tests {
             &AtomicBool::new(true),
         );
         assert!(out.is_empty());
+    }
+
+    /// Symphonia guesses the length of such a file; the app counts its frames.
+    #[test]
+    fn mp3_without_a_length_header_gives_null_tags() {
+        let tmp = Tmp::new("noxing");
+        tmp.file(
+            "a.mp3",
+            include_bytes!("../tests/fixtures/library_no_xing.mp3"),
+        );
+        assert_eq!(tags_of(&scan(&tmp, vec![])).1, None);
+    }
+
+    #[test]
+    fn a_panic_on_one_file_is_reported_not_fatal() {
+        let event = guard(Some(1), "/m/bad.flac", || panic!("boom"));
+        assert!(matches!(event, Event::LibraryError { path, .. } if path == "/m/bad.flac"));
     }
 }

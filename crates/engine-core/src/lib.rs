@@ -14,6 +14,7 @@ mod dsf;
 pub mod dsp;
 mod id3;
 mod library;
+pub use library::WORKER_THREAD;
 pub mod loudness;
 pub mod mp4_gapless;
 mod player;

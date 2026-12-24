@@ -27,7 +27,7 @@ jobs:
         include:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: win32-x64, ext: ".exe" }
           - { os: macos-latest, target: aarch64-apple-darwin, platform: darwin-arm64, ext: "" }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, platform: linux-x64, ext: "" }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x64, ext: "" }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,6 +44,20 @@ jobs:
         run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release -p echovault-engine --target ${{ matrix.target }}
+      # Guard the "runs on the distros the app runs on" promise.
+      - name: Check glibc requirements
+        if: runner.os == 'Linux'
+        run: |
+          need=$(objdump -T "target/${{ matrix.target }}/release/echovault-engine" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+          echo "needs glibc $need"
+          [ "$(printf '%s\n2.35\n' "$need" | sort -V | tail -1)" = "2.35" ] || { echo "::error::needs glibc $need, newer than 2.35"; exit 1; }
+      - name: Check the Visual C++ runtime is linked in
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if grep -aqi 'vcruntime140' "target/${{ matrix.target }}/release/echovault-engine.exe"; then
+            echo "::error::the engine needs the Visual C++ redistributable"; exit 1
+          fi
       - name: Stage binary
         shell: bash
         run: |
