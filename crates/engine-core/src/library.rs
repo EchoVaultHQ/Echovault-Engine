@@ -356,7 +356,8 @@ mod tests {
             Tmp(dir)
         }
         fn file(&self, rel: &str, bytes: &[u8]) -> String {
-            let path = self.0.join(rel);
+            // Component by component, so Windows gets its own separators.
+            let path = rel.split('/').fold(self.0.clone(), |p, c| p.join(c));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, bytes).unwrap();
             s(&path)
