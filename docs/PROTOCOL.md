@@ -52,6 +52,7 @@ backend.
 | `set_replaygain` | `mode` (`off`, `track`, `album`), `preamp_db` (optional, default 0, clamped to ±15) | `ack`, or `error` `bad_request` for a non-finite preamp | implemented |
 | `set_eq` | `gains_db` (exactly 10 numbers, dB, for 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16 kHz; clamped to ±24) | `ack`, or `error` `bad_request` for the wrong count | implemented |
 | `set_next` | `path` or `null`, optional `replay_gain`, `cue` | `ack` / `error` (same codes as `load`; `bad_request` if nothing is loaded) | implemented |
+| `library_scan` | `roots`, `extensions` (with the dot), `cover_dir`, `known: [{path, size, mtime_ms}]` | `library_total`, `library_dir` / `library_error`, `library_file` in path order, `library_done` (no `ack`); `error` `bad_request` while one is running | implemented |
 
 Unimplemented commands reply `error` with code `not_implemented`.
 
@@ -97,6 +98,10 @@ Playback semantics:
 - CUE: `cue_sheet` carries `{title?, performer?, tracks: [{number, title?, performer?, file, start, end?, replay_gain?}]}`. Positions are in CD frames (1/75 s). To play a track, `load` its `file` with `cue: {start, end}` (and its `replay_gain`, if given); position and duration are then those of the track. `set_next` takes the same, and consecutive tracks of one file join gaplessly. `track_changed.path` is the file, so the app keeps count of which track it queued.
 - DoP: with `set_output {dop: true}` in exclusive mode, a DSD file goes to the DAC as 24-bit words at the DSD rate / 16 (176.4 kHz for DSD64, 352.8 for DSD128, 705.6 for DSD256), and `output_info.dop` and `bit_perfect` are true. Volume, the equaliser and ReplayGain do nothing while it holds, so the app should show that. If the device cannot run that rate and channel count at 24 bits or more, the file is converted to PCM as usual. A queued track that cannot share the stream (PCM behind DoP, or another DSD rate) reopens the device when the current one ends, with a short gap. A DAC without DoP support plays quiet noise: offer it only as an opt-in.
 - Output formats: the engine opens the device with the file's rate and channel count when it can. Otherwise it opens the closest format on offer (keeping the rate if possible, then stereo) and converts: mono is duplicated to both sides, surround is downmixed to stereo (LFE dropped, no clipping), and a different sample rate is resampled. `position_ms` and `duration_ms` always describe the file, not the device. `load` fails with `device_failed` only when the device offers no usable format.
+
+## Library scan
+
+`library_scan` walks `roots` at any depth, following links once. A file whose size and `mtime_ms` match its `known` entry is reported `unchanged` and not opened; `size: null` forces it to be read, `mtime_ms: null` matches any time. Files listed in `known` are reported even if their extension is not in `extensions`. Other files get `hash` (SHA-256) and `tags` (`title`, `artist`, `album`, `duration` in seconds, `bit_depth`, `sample_rate`, `bitrate`, `cover`), with `tags: null` when the tags or the length cannot be read. Covers are written to `<cover_dir>/<hash>.jpg`. `library_error` names a folder or file that could not be read: do not treat what is under it as deleted. A scan without `library_done` is incomplete. Hashing uses `ECHOVAULT_SCAN_THREADS` threads (default: up to 4). To cancel, stop the process.
 
 ## Events
 

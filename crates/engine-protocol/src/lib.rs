@@ -64,6 +64,18 @@ pub enum Command {
     Scan {
         paths: Vec<String>,
     },
+    /// Walk folders at any depth and report every audio file, with its hash and
+    /// tags unless `known` says it has not changed. `library_total`, then
+    /// `library_dir` / `library_error`, then `library_file` in path order, then
+    /// `library_done`. Runs on its own thread.
+    LibraryScan {
+        roots: Vec<String>,
+        /// With the dot, any case (`.flac`).
+        extensions: Vec<String>,
+        cover_dir: String,
+        #[serde(default)]
+        known: Vec<KnownFile>,
+    },
     /// Decode a file without playing it: waveform overview, DR score and FLAC
     /// integrity, answered by one `analysis` event. Queues with `scan`.
     Analyze {
@@ -255,6 +267,64 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         album: Option<AlbumLoudness>,
     },
+    /// How many `library_file` events will follow.
+    LibraryTotal {
+        id: Option<u64>,
+        total: u64,
+    },
+    LibraryDir {
+        id: Option<u64>,
+        path: String,
+    },
+    LibraryFile {
+        id: Option<u64>,
+        path: String,
+        dir: String,
+        size: u64,
+        mtime_ms: i64,
+        unchanged: bool,
+        /// Lowercase hex SHA-256 of the whole file; absent when unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+        /// `null` when unchanged or the tags or duration cannot be read.
+        #[serde(default)]
+        tags: Option<LibraryTags>,
+    },
+    /// A folder or file that could not be read; the scan carries on.
+    LibraryError {
+        id: Option<u64>,
+        path: String,
+        message: String,
+    },
+    LibraryDone {
+        id: Option<u64>,
+    },
+}
+
+/// A file the app already has. `size: None` means "process again";
+/// `mtime_ms: None` matches any time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnownFile {
+    pub path: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub mtime_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryTags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    /// Seconds.
+    pub duration: f64,
+    /// 0 when the format has none.
+    pub bit_depth: u32,
+    pub sample_rate: u32,
+    pub bitrate: u64,
+    /// Path of the written cover image.
+    pub cover: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +481,26 @@ mod tests {
         assert!(
             serde_json::from_str::<Request>(r#"{"cmd":"set_replaygain","mode":"loud"}"#).is_err()
         );
+    }
+
+    #[test]
+    fn library_scan_request_round_trips() {
+        let json = r#"{"id":1,"cmd":"library_scan","roots":["/m"],"extensions":[".flac"],"cover_dir":"/c","known":[{"path":"/m/a.flac","size":null,"mtime_ms":5}]}"#;
+        let req: Request = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            req.command,
+            Command::LibraryScan {
+                roots: vec!["/m".into()],
+                extensions: vec![".flac".into()],
+                cover_dir: "/c".into(),
+                known: vec![KnownFile {
+                    path: "/m/a.flac".into(),
+                    size: None,
+                    mtime_ms: Some(5)
+                }],
+            }
+        );
+        assert_eq!(serde_json::to_string(&req).unwrap(), json);
     }
 
     #[test]

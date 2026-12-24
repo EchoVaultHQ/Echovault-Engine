@@ -2,9 +2,13 @@ name: Release
 
 # Tag vX.Y.Z to build the engine for every platform and publish a GitHub
 # release with archives, per-file sha256 and engine-manifest.json.
+# Linux and Windows are required. If macOS fails (GitHub's arm64 runners are
+# sometimes unavailable) the release is published without it; re-run the failed
+# job to add it.
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch: # build only, to check the three platforms
 
 permissions:
   contents: write
@@ -16,13 +20,14 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: win32-x64, ext: ".exe" }
           - { os: macos-latest, target: aarch64-apple-darwin, platform: darwin-arm64, ext: "" }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, platform: linux-x64, ext: "" }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x64, ext: "" }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -39,6 +44,20 @@ jobs:
         run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release -p echovault-engine --target ${{ matrix.target }}
+      # Guard the "runs on the distros the app runs on" promise.
+      - name: Check glibc requirements
+        if: runner.os == 'Linux'
+        run: |
+          need=$(objdump -T "target/${{ matrix.target }}/release/echovault-engine" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+          echo "needs glibc $need"
+          [ "$(printf '%s\n2.35\n' "$need" | sort -V | tail -1)" = "2.35" ] || { echo "::error::needs glibc $need, newer than 2.35"; exit 1; }
+      - name: Check the Visual C++ runtime is linked in
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if grep -aqi 'vcruntime140' "target/${{ matrix.target }}/release/echovault-engine.exe"; then
+            echo "::error::the engine needs the Visual C++ redistributable"; exit 1
+          fi
       - name: Stage binary
         shell: bash
         run: |
@@ -52,12 +71,15 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Require the Linux and Windows builds
+        run: test -f dist/echovault-engine-linux-x64 && test -f dist/echovault-engine-win32-x64.exe
       - name: Write manifest and checksums
         run: |
           cd dist

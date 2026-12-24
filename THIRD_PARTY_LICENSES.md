@@ -19,3 +19,5 @@ first (see `docs/PLAN.md`, "Licence rules").
 | objc2-core-audio, objc2-core-audio-types, objc2-core-foundation | 0.3 | MIT OR Apache-2.0 OR Zlib | CoreAudio hog mode and physical formats for exclusive output on macOS (already pulled in by cpal; now also used directly) |
 | wasapi | 0.28 | MIT | WASAPI exclusive-mode output on Windows (Windows builds only; its `windows` bindings are MIT OR Apache-2.0) |
 | md-5 | 0.10 | MIT OR Apache-2.0 | The FLAC integrity check (`analyze`) |
+| walkdir | 2 | Unlicense OR MIT | Folder walking for `library_scan` |
+| sha2 | 0.11 | MIT OR Apache-2.0 | Content hashes for `library_scan` |

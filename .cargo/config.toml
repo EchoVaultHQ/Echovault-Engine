@@ -3,3 +3,7 @@
 # version pin: it changes nothing on CMake 3.
 [env]
 CMAKE_POLICY_VERSION_MINIMUM = { value = "3.5", force = false }
+
+# The app does not ship the Visual C++ runtime, so link it into the engine.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

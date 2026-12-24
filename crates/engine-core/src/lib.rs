@@ -13,6 +13,8 @@ pub mod dsd;
 mod dsf;
 pub mod dsp;
 mod id3;
+mod library;
+pub use library::WORKER_THREAD;
 pub mod loudness;
 pub mod mp4_gapless;
 mod player;
@@ -38,6 +40,7 @@ pub struct Engine {
     player: Option<(Sender<Msg>, JoinHandle<()>)>,
     /// Loudness scans run on their own thread, started with the first one.
     scanner: Option<(Sender<ScanJob>, JoinHandle<()>)>,
+    library: Option<JoinHandle<()>>,
     /// Set when the engine stops, so that a long scan ends at its next packet.
     cancel: Arc<AtomicBool>,
 }
@@ -146,6 +149,7 @@ impl Engine {
             events,
             player: Some((tx, handle)),
             scanner: None,
+            library: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -296,6 +300,18 @@ impl Engine {
                 },
             ),
             Command::Scan { paths } => self.scan(id, paths),
+            Command::LibraryScan {
+                roots,
+                extensions,
+                cover_dir,
+                known,
+            } => self.library_scan(library::Scan {
+                id,
+                roots,
+                extensions,
+                cover_dir,
+                known,
+            }),
             Command::Analyze { path, points } => {
                 let points = points.map_or(analysis::DEFAULT_POINTS, |p| p as usize);
                 self.queue_job(ScanJob::Analyze { id, path, points });
@@ -320,6 +336,25 @@ impl Engine {
         self.queue_job(ScanJob::Loudness { id, paths });
     }
 
+    fn library_scan(&mut self, scan: library::Scan) {
+        if self.library.as_ref().is_some_and(|h| !h.is_finished()) {
+            self.emit(Event::Error {
+                id: scan.id,
+                code: ErrorCode::BadRequest,
+                message: "a library scan is already running".into(),
+            });
+            return;
+        }
+        let (events, cancel) = (self.events.clone(), self.cancel.clone());
+        let handle = thread::Builder::new()
+            .name("library".into())
+            .spawn(move || {
+                library::run(scan, &mut |e| drop(events.send(e)), &cancel);
+            })
+            .expect("spawn library thread");
+        self.library = Some(handle);
+    }
+
     /// Hand a job to the scanner thread, starting it on the first one.
     fn queue_job(&mut self, job: ScanJob) {
         if self.scanner.is_none() {
@@ -341,6 +376,9 @@ impl Engine {
         self.cancel.store(true, Ordering::Relaxed);
         if let Some((tx, handle)) = self.scanner.take() {
             drop(tx);
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.library.take() {
             let _ = handle.join();
         }
     }

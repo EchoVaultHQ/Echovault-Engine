@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/engine-protocol", "crates/engine-core", "crates/engine-output", "crates/engine-cli"]
 
 [workspace.package]
-version = "0.1.0-alpha.4"
+version = "0.1.0-beta.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/EchoVaultHQ/echovault-engine"
@@ -20,4 +20,5 @@ echovault-output = { path = "crates/engine-output", default-features = false }
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# Unwinding lets library_scan survive a parser panic; main() aborts on all others.
+panic = "unwind"

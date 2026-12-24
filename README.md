@@ -32,7 +32,7 @@ printf '{"id":1,"cmd":"hello","protocol_version":1}\n{"cmd":"shutdown"}\n' | car
 ```
 
 ```
-{"event":"ready","protocol_version":1,"engine_version":"0.1.0-alpha.4"}
+{"event":"ready","protocol_version":1,"engine_version":"0.1.0-beta.1"}
 {"event":"ack","id":1}
 {"event":"ack","id":null}
 ```
