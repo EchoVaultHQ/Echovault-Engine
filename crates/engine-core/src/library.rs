@@ -11,7 +11,13 @@ use std::time::UNIX_EPOCH;
 
 use echovault_protocol::{Event, KnownFile, LibraryTags};
 use sha2::{Digest, Sha256};
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::{MetadataOptions, StandardTag, StandardVisualKey};
 use walkdir::WalkDir;
+
+use crate::decoder::Decoder;
 
 /// Files are worked in chunks so events stay in path order and stream steadily.
 const CHUNK: usize = 64;
@@ -132,7 +138,8 @@ fn walk(
                 continue;
             }
             let lower = path.to_lowercase();
-            if !extensions.iter().any(|e| lower.ends_with(e.as_str())) && !known.contains_key(path) {
+            if !extensions.iter().any(|e| lower.ends_with(e.as_str())) && !known.contains_key(path)
+            {
                 continue;
             }
             let dir = entry.path().parent().and_then(Path::to_str).unwrap_or(root);
@@ -159,20 +166,15 @@ fn describe(scan: &Scan, path: &str, found: &Found, known: Option<&KnownFile>) -
     }
 }
 
-fn inspect(
-    scan: &Scan,
-    path: &str,
-    found: &Found,
-    known: Option<&KnownFile>,
-) -> io::Result<Event> {
+fn inspect(scan: &Scan, path: &str, found: &Found, known: Option<&KnownFile>) -> io::Result<Event> {
     let meta = found.path.metadata()?;
     let size = meta.len();
     let mtime_ms = meta
         .modified()?
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
-    let unchanged = known
-        .is_some_and(|k| k.size == Some(size) && k.mtime_ms.is_none_or(|m| m == mtime_ms));
+    let unchanged =
+        known.is_some_and(|k| k.size == Some(size) && k.mtime_ms.is_none_or(|m| m == mtime_ms));
     let (hash, tags) = if unchanged {
         (None, None)
     } else {
@@ -210,8 +212,85 @@ fn sha256(path: &Path) -> io::Result<String> {
         .collect())
 }
 
-fn read_tags(_path: &Path, _cover_dir: &str, _hash: &str, _size: u64) -> Option<LibraryTags> {
-    None
+/// `None` when the file cannot be read or does not say how long it is; the app
+/// then reads it with its own parser rather than store a length of 0.
+fn read_tags(path: &Path, cover_dir: &str, hash: &str, size: u64) -> Option<LibraryTags> {
+    let info = Decoder::open(path).ok()?.info().clone();
+    let duration = info.duration_ms().filter(|&ms| ms > 0)? as f64 / 1000.0;
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let stream = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            stream,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .ok()?;
+
+    let (mut title, mut artist, mut album) = (None, None, None);
+    let mut picture: Option<(bool, Box<[u8]>)> = None;
+    let mut metadata = format.metadata();
+    loop {
+        if let Some(revision) = metadata.current() {
+            let tracks = revision.per_track.iter().map(|t| &t.metadata);
+            // Within a revision the first value wins; a newer revision replaces it.
+            let (mut t, mut ar, mut al) = (None, None, None);
+            for container in std::iter::once(&revision.media).chain(tracks) {
+                for tag in &container.tags {
+                    match &tag.std {
+                        Some(StandardTag::TrackTitle(v)) => t = t.or(Some(v.to_string())),
+                        Some(StandardTag::Artist(v)) => ar = ar.or(Some(v.to_string())),
+                        Some(StandardTag::Album(v)) => al = al.or(Some(v.to_string())),
+                        _ => {}
+                    }
+                }
+                for visual in &container.visuals {
+                    let front = visual.usage == Some(StandardVisualKey::FrontCover);
+                    if picture
+                        .as_ref()
+                        .is_none_or(|(was_front, _)| front && !was_front)
+                    {
+                        picture = Some((front, visual.data.clone()));
+                    }
+                }
+            }
+            title = t.or(title);
+            artist = ar.or(artist);
+            album = al.or(album);
+        }
+        // Older revisions first, so a newer value for the same tag wins.
+        if metadata.pop().is_none() {
+            break;
+        }
+    }
+
+    let cover = picture.and_then(|(_, data)| write_cover(cover_dir, hash, &data));
+    Some(LibraryTags {
+        title,
+        artist,
+        album,
+        duration,
+        bit_depth: info.bit_depth.unwrap_or(0),
+        sample_rate: info.sample_rate,
+        bitrate: (size as f64 * 8.0 / duration).round() as u64,
+        cover,
+    })
+}
+
+/// Named by content hash, so two files called `01.flac` keep their own art.
+fn write_cover(dir: &str, hash: &str, data: &[u8]) -> Option<String> {
+    let path = Path::new(dir).join(format!("{hash}.jpg"));
+    let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, data));
+    if let Err(e) = written {
+        eprintln!("library: cannot write {}: {e}", path.display());
+        return None;
+    }
+    path.to_str().map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -224,7 +303,8 @@ mod tests {
     struct Tmp(PathBuf);
     impl Tmp {
         fn new(name: &str) -> Tmp {
-            let dir = std::env::temp_dir().join(format!("ev-library-{}-{name}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("ev-library-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Tmp(dir)
@@ -284,7 +364,9 @@ mod tests {
         events
             .iter()
             .find_map(|e| match e {
-                Event::LibraryFile { unchanged, hash, .. } => Some((*unchanged, hash.is_some())),
+                Event::LibraryFile {
+                    unchanged, hash, ..
+                } => Some((*unchanged, hash.is_some())),
                 _ => None,
             })
             .unwrap()
@@ -296,9 +378,15 @@ mod tests {
         let x = tmp.file("a/b/c/d/e/f/x.FLAC", b"x");
         let events = scan(&tmp, vec![]);
         assert_eq!(paths(&events), [x]);
-        assert!(events.contains(&Event::LibraryTotal { id: Some(1), total: 1 }));
+        assert!(events.contains(&Event::LibraryTotal {
+            id: Some(1),
+            total: 1
+        }));
         assert_eq!(events.last(), Some(&Event::LibraryDone { id: Some(1) }));
-        let dirs = events.iter().filter(|e| matches!(e, Event::LibraryDir { .. })).count();
+        let dirs = events
+            .iter()
+            .filter(|e| matches!(e, Event::LibraryDir { .. }))
+            .count();
         assert_eq!(dirs, 7);
     }
 
@@ -315,7 +403,10 @@ mod tests {
     fn marks_unchanged() {
         let tmp = Tmp::new("same");
         let a = tmp.file("a.flac", b"abc");
-        let mtime = match scan(&tmp, vec![]).iter().find(|e| matches!(e, Event::LibraryFile { .. })) {
+        let mtime = match scan(&tmp, vec![])
+            .iter()
+            .find(|e| matches!(e, Event::LibraryFile { .. }))
+        {
             Some(Event::LibraryFile { mtime_ms, .. }) => *mtime_ms,
             _ => panic!("no file"),
         };
@@ -350,6 +441,88 @@ mod tests {
         std::os::unix::fs::symlink(&tmp.0, tmp.0.join("sub/back")).unwrap();
         let events = scan(&tmp, vec![]);
         assert_eq!(paths(&events), [a]);
-        assert!(!events.iter().any(|e| matches!(e, Event::LibraryError { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::LibraryError { .. })));
+    }
+
+    const FLAC: &[u8] = include_bytes!("../tests/fixtures/library_tagged.flac");
+    const MP3: &[u8] = include_bytes!("../tests/fixtures/library_tagged.mp3");
+
+    fn tags_of(events: &[Event]) -> (String, Option<LibraryTags>) {
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::LibraryFile { hash, tags, .. } => Some((hash.clone()?, tags.clone())),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn hashes_reads_tags_and_writes_the_cover() {
+        let tmp = Tmp::new("tags");
+        tmp.file("a.flac", FLAC);
+        let (hash, tags) = tags_of(&scan(&tmp, vec![]));
+        assert_eq!(
+            hash,
+            "f8101fc52193469a998a57c5dab481341da6a5c21aed442648981e47dbc16af6"
+        );
+        let tags = tags.unwrap();
+        assert_eq!(tags.title.as_deref(), Some("Song"));
+        assert_eq!(tags.artist.as_deref(), Some("Singer"));
+        assert_eq!(tags.album.as_deref(), Some("Record"));
+        assert_eq!((tags.sample_rate, tags.bit_depth), (44100, 16));
+        assert!((tags.duration - 1.0).abs() < 0.01);
+        assert!(tags.bitrate > 0);
+        let cover = tags.cover.unwrap();
+        assert_eq!(cover, s(&tmp.0.join("covers").join(format!("{hash}.jpg"))));
+        assert!(fs::read(cover).unwrap().starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn mislabelled_file_parses_by_content() {
+        let tmp = Tmp::new("mislabelled");
+        tmp.file("really-mp3.m4a", MP3);
+        let tags = tags_of(&scan(&tmp, vec![])).1.unwrap();
+        assert_eq!(tags.title.as_deref(), Some("Song"));
+        assert!(tags.cover.is_none());
+    }
+
+    #[test]
+    fn unreadable_tags_are_null_but_hashed() {
+        let tmp = Tmp::new("garbage");
+        tmp.file("bad.flac", b"not audio at all");
+        let (hash, tags) = tags_of(&scan(&tmp, vec![]));
+        assert_eq!((hash.len(), tags), (64, None));
+    }
+
+    #[test]
+    fn output_is_in_path_order() {
+        let tmp = Tmp::new("order");
+        let mut made: Vec<String> = (0..150)
+            .map(|i| tmp.file(&format!("{}/{i}.flac", i % 3), b"x"))
+            .collect();
+        made.sort();
+        assert_eq!(paths(&scan(&tmp, vec![])), made);
+    }
+
+    #[test]
+    fn cancelled_scan_never_reports_done() {
+        let tmp = Tmp::new("cancel");
+        tmp.file("a.flac", b"x");
+        let mut out = Vec::new();
+        run(
+            Scan {
+                id: None,
+                roots: vec![s(&tmp.0)],
+                extensions: vec![".flac".into()],
+                cover_dir: s(&tmp.0),
+                known: vec![],
+            },
+            &mut |e| out.push(e),
+            &AtomicBool::new(true),
+        );
+        assert!(out.is_empty());
     }
 }
